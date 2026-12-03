@@ -1,6 +1,6 @@
 import Foundation
 
-/// 多实例编排：第 2..N 屏各持独立实例管理器（D1/D13）；首屏走主 conf，不经注册表。
+/// 多实例编排：每块屏各持独立实例管理器（D1/D13；含原首屏迁移槽）。
 /// 实例的启动/重启必须串行化（spike S7：并发探测互卡）——顺序由编排层负责，注册表只管生命周期与查找。
 public final class SunshineInstanceRegistry {
     private let lock = NSLock()
@@ -25,7 +25,10 @@ public final class SunshineInstanceRegistry {
             binPath: binary.path,
             confPath: InstanceConf.confURL(for: display.id).path,
             logURL: InstanceConf.logURL(for: display.id),
-            label: display.name)
+            label: display.name,
+            homeDirectory: InstanceConf.homeDirectory(for: display.id),
+            workingDirectory: InstanceConf.directory(for: display.id),
+            basePort: display.sunshinePort)
         instances[display.id] = manager
         return manager
     }
@@ -34,6 +37,13 @@ public final class SunshineInstanceRegistry {
         lock.lock()
         defer { lock.unlock() }
         return instances[slotID]
+    }
+
+    /// 当前持有的全部实例管理器（退出/换装逐个 stop 用；不按当前配置过滤）。
+    public func allManagers() -> [ChildProcessSunshineManager] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(instances.values)
     }
 
     /// 遗忘实例（调用方先 stop）。删除屏时随后清理实例目录。

@@ -1,5 +1,6 @@
 // PairingWindow.swift — 配对窗口（W3，SwiftUI）：凭据预置 → 轮询待配对设备 → PIN 提交。
-// 凭据为空即自动预置接管（首屏与扩展屏一致）；已自设凭据时首屏走 Web UI 引导（凭据归用户）。
+// 凭据为空即自动预置接管；已自设凭据时降级为 Web UI 引导（凭据归用户）。
+// 传输：InstanceWebConnection 以槽内受管证书 pin 服务端，不匹配不发送任何请求。
 
 import AppKit
 import SwiftUI
@@ -9,8 +10,7 @@ import MoonRiseCore
 final class PairingModel: ObservableObject {
     enum Phase: Equatable {
         case provisioning
-        case fallback(String)   // 凭据预置失败（用户已自设 / 超时离线）
-        case primaryGuide       // 首屏：Web UI 配对引导
+        case fallback(String)   // 凭据预置失败（用户已自设 / 超时离线 / 端口身份不符）
         case running
     }
 
@@ -23,26 +23,29 @@ final class PairingModel: ObservableObject {
     @Published var pairedDone = false
     @Published var credentials: InstanceWebAPI.Credentials?
 
+    private var connection: InstanceWebAPI.Connection?
     private var pollTask: Task<Void, Never>?
 
-    /// 启动配对：先尝试自动预置凭据（凭据为空即接管，首屏与扩展屏一致——首屏重置后账号为空，
-    /// 可一站式配对）；已自设凭据或实例未就绪时降级：首屏走 Web UI 引导，扩展屏走就地提示。
-    func start(webPort: Int, isPrimary: Bool, credentialsURL: URL) {
+    /// 启动配对：先尝试自动预置凭据（凭据为空即接管，一站式配对）；
+    /// 已自设凭据、实例未就绪或端口身份不符时降级为 Web UI 引导。
+    func start(webPort: Int, certURL: URL?, credentialsURL: URL) {
+        let connection = InstanceWebAPI.Connection(certURL: certURL, webPort: webPort)
         Task {
-            if let credentials = await InstanceWebAPI.provisionCredentialsIfNeeded(credentialsURL: credentialsURL, webPort: webPort) {
+            if let credentials = await InstanceWebAPI.provisionCredentialsIfNeeded(connection: connection, credentialsURL: credentialsURL) {
                 self.credentials = credentials
+                self.connection = connection
                 phase = .running
                 pollTask = Task { [weak self] in
                     while !Task.isCancelled {
-                        await self?.poll(webPort: webPort)
+                        await self?.poll()
                         try? await Task.sleep(for: .seconds(2))
                     }
                 }
                 return
             }
-            phase = isPrimary
-                ? .primaryGuide
-                : .fallback("该实例使用自设 Web UI 凭据（或实例未就绪），请到 Web UI 配对")
+            phase = .fallback(connection.isPinned
+                ? "该实例使用自设 Web UI 凭据（或实例未就绪），请到 Web UI 配对"
+                : "无法确认端口上的服务属于本屏实例（证书缺失或不符），已停止自动配对")
         }
     }
 
@@ -51,9 +54,10 @@ final class PairingModel: ObservableObject {
         pollTask = nil
     }
 
-    func poll(webPort: Int) async {
+    func poll() async {
+        guard let connection else { return }
         do {
-            let newDevices = try await InstanceWebAPI.pendingPairings(credentials: credentials, webPort: webPort)
+            let newDevices = try await InstanceWebAPI.pendingPairings(connection: connection, credentials: credentials)
             if newDevices.map(\.id) != devices.map(\.id) {
                 Log.info("配对轮询：待配对设备 \(newDevices.map(\.name))")
             }
@@ -68,7 +72,8 @@ final class PairingModel: ObservableObject {
         }
     }
 
-    func submit(webPort: Int) {
+    func submit() {
+        guard let connection else { return }
         guard let device = devices.first(where: { $0.id == selectedDeviceID }) else { return }
         guard let credentials else {
             result = ("✗ 实例 Web 凭据未预置", false)
@@ -80,8 +85,8 @@ final class PairingModel: ObservableObject {
         Task {
             do {
                 let paired = try await InstanceWebAPI.submitPin(
+                    connection: connection,
                     credentials: credentials,
-                    webPort: webPort,
                     pairingID: pairingID,
                     name: deviceName,
                     pin: pin)
@@ -98,13 +103,13 @@ final class PairingModel: ObservableObject {
                     Log.error("配对被拒：PIN 错误或验证失败，清理残留会话 \(pairingID)")
                     result = ("✗ 配对失败：PIN 错误或验证失败（客户端重新发起后可再试）", false)
                     // 清理残留会话（失败后服务端可能仍挂着重试会话）
-                    try? await InstanceWebAPI.cancelPairing(credentials: credentials, webPort: webPort, pairingID: pairingID)
+                    try? await InstanceWebAPI.cancelPairing(connection: connection, credentials: credentials, pairingID: pairingID)
                 }
             } catch {
                 Log.error("配对提交异常：\(error.localizedDescription)")
                 result = ("✗ \(error.localizedDescription)", false)
                 // 异常路径也可能留下半完成的会话，一并清理
-                try? await InstanceWebAPI.cancelPairing(credentials: credentials, webPort: webPort, pairingID: pairingID)
+                try? await InstanceWebAPI.cancelPairing(connection: connection, credentials: credentials, pairingID: pairingID)
             }
         }
     }
@@ -114,8 +119,13 @@ struct PairingView: View {
     let slotID: UUID
     let screenName: String
     let webPort: Int
-    let isPrimary: Bool
-    /// MoonRise 侧凭据副本路径（实例 webui.json 或主实例同目录 webui.json）。
+    /// 实例 base 端口（Moonlight 手动添加主机的端口号）。
+    let port: Int
+    /// 本机全部有效 IPv4（与端口逐行组成主机地址，供 Moonlight 添加用）。
+    let lanAddresses: [String]
+    /// 槽内受管证书（credentials/cacert.pem）：pin 服务端身份。
+    let certURL: URL
+    /// MoonRise 侧凭据副本路径（实例 credentials/webui.json）。
     let credentialsURL: URL
     let onClose: () -> Void
 
@@ -133,15 +143,6 @@ struct PairingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             case .fallback(let message):
                 Text("⚠ \(message)")
-                    .font(.callout)
-                Button("打开 Web UI") {
-                    if let url = URL(string: "https://localhost:\(webPort)") {
-                        openURL(url)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            case .primaryGuide:
-                Text("\(screenName) 使用你自设的 Web UI 凭据，配对请到 Web UI 完成：")
                     .font(.callout)
                 Text("1. 打开 \(webUIText)\n2. 登录后在「PIN」页输入客户端显示的 PIN")
                     .font(.callout)
@@ -176,7 +177,7 @@ struct PairingView: View {
                         TextField("4 位数字", text: $model.pin)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 100)
-                        Button("提交配对") { model.submit(webPort: webPort) }
+                        Button("提交配对") { model.submit() }
                             .disabled(!InstanceWebAPI.isValidPin(model.pin) || model.selectedDeviceID == nil)
                     }
                 }
@@ -187,6 +188,7 @@ struct PairingView: View {
                 }
                 credentialsSection
             }
+            hostAddressesSection
             HStack {
                 Spacer()
                 Button("关闭") { onClose() }
@@ -197,10 +199,38 @@ struct PairingView: View {
         .task {
             model.start(
                 webPort: webPort,
-                isPrimary: isPrimary,
+                certURL: certURL,
                 credentialsURL: credentialsURL)
         }
         .onDisappear { model.stop() }
+    }
+
+    /// 主机地址参考：本机每个有效 IPv4 × 本屏端口，一行一条（Moonlight 手动添加用）。
+    /// 空串拼接后再交给 Text：避免端口被本地化格式插值加千分位。
+    @ViewBuilder
+    private var hostAddressesSection: some View {
+        if !lanAddresses.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("主机地址（Moonlight 手动添加用）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                ForEach(lanAddresses, id: \.self) { ip in
+                    HStack(spacing: 8) {
+                        let address = ip + ":" + String(port)
+                        Text(address)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        Button("复制") { AppController.copyToPasteboard(address) }
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassSurface(cornerRadius: 8)
+        }
     }
 
     private var webUIText: String {

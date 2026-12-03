@@ -31,6 +31,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let state: ScreenState
         let syncStatus: String
         let instanceStatus: String
+        let instanceRunning: Bool
     }
 
     private let store = ConfigStore()
@@ -38,7 +39,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var config: AppConfig { store.config }
     private let sunshineStore = ManagedSunshineStore()
     private var virtualController: VirtualDisplayController?
-    private var sunshineManager: SunshineManaging
     private var registry: SunshineInstanceRegistry?
     private var orchestrator: DisplayOrchestrator?
 
@@ -52,10 +52,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     // MARK: - 生命周期
 
     override init() {
-        sunshineManager = ChildProcessSunshineManager(
-            binPath: Paths.managedSunshineExecutableURL.path,
-            confPath: Paths.expandTilde(store.config.sunshine.configPath),
-            logURL: Paths.stateDirectory.appendingPathComponent("sunshine-child.log"))
         super.init()
     }
 
@@ -75,7 +71,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard ManagedSunshineStore.isReady() else {
                 self.phase = .locked
                 Log.info("Sunshine 未获取：进入锁定态，打开设置窗口 Sunshine 页")
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     self.syncPanel()
                     self.showSettings(page: .sunshine)
                 }
@@ -95,7 +91,6 @@ final class AppController: NSObject, NSApplicationDelegate {
             let orchestrator = DisplayOrchestrator(
                 controller: controller,
                 registry: registry,
-                primaryManager: self.sunshineManager,
                 configProvider: { [weak self] in self?.store.config ?? AppConfig() },
                 liveDisplayIDs: { [weak self] in self?.liveIDs() ?? [] })
             orchestrator.streamMonitor.onStreamingChanged = { [weak self] _, _ in
@@ -112,13 +107,13 @@ final class AppController: NSObject, NSApplicationDelegate {
             // 权限引导：屏幕捕获或输入控制缺失时自动打开设置窗口「权限」页
             self.lastCapturePermission = CapturePermission.granted
             if !CapturePermission.granted || !CapturePermission.inputControlGranted {
-                DispatchQueue.main.async { self.showSettings(page: .permission) }
+                Task { @MainActor in self.showSettings(page: .permission) }
                 Log.info("屏幕捕获/输入控制权限缺失：已打开设置窗口权限页")
             }
             if self.config.keepHostScaling {
                 HostDisplayModeKeeper.snapshot()   // Moon 建屏前记录 host 显示模式基线
             }
-            try orchestrator.reconcile()
+            orchestrator.reconcile()
             if self.config.keepHostScaling {
                 HostDisplayModeKeeper.restoreAll() // 拓扑变化后恢复 host 缩放
             }
@@ -140,13 +135,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         if config.keepHostScaling {
             HostDisplayModeKeeper.restoreAll()   // Moon 销毁后恢复 host 缩放
         }
-        // 扩展屏实例逐个停（串行），再停首屏主实例
-        for display in config.displays where display.sunshinePort != nil {
-            if let manager = registry?.managerIfExists(for: display.id) {
-                try? manager.stop()
-            }
-        }
-        try? sunshineManager.stop()
+        // registry 实际持有的实例逐个停（串行；不按当前配置过滤）
+        registry?.allManagers().forEach { try? $0.stop() }
         reconfigUserData?.release()
         reconfigUserData = nil
     }
@@ -166,11 +156,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let instanceRunning: Bool
                 let instanceStatus: String
                 if display.sunshinePort == nil {
-                    instanceStatus = sunshineManager.statusLine()
-                    instanceRunning = instanceStatus != "未运行"
+                    instanceStatus = "未分配端口"
+                    instanceRunning = false
                 } else if let manager = registry?.managerIfExists(for: display.id) {
                     instanceStatus = manager.statusLine()
-                    instanceRunning = instanceStatus != "未运行"
+                    instanceRunning = manager.isActive
                 } else {
                     instanceStatus = "未创建"
                     instanceRunning = false
@@ -190,7 +180,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                     port: display.sunshinePort,
                     state: state,
                     syncStatus: orchestrator?.syncStatus[display.id] ?? "",
-                    instanceStatus: instanceStatus)
+                    instanceStatus: instanceStatus,
+                    instanceRunning: instanceRunning)
             }
     }
 
@@ -204,13 +195,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     // MARK: - 核心动作（后台执行）
 
-    /// 全量收敛（diff；看门狗/回调/重新同步共用）
-    private func reconcileNow() throws {
-        guard let orchestrator else {
-            throw NSError(domain: "com.rexzhang.moonrise", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "编排器不可用"])
-        }
-        try orchestrator.reconcile()
+    /// 全量收敛（diff；看门狗/回调/重新同步共用；逐槽失败已记入 syncStatus）
+    private func reconcileNow() {
+        guard orchestrator != nil else { return }
+        orchestrator?.reconcile()
         phase = .running
         writeState()
     }
@@ -254,7 +242,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let currentPhase = phase
         let snapshots = screenSummaries()
         let currentBusy = busy
-        DispatchQueue.main.async {
+        Task { @MainActor in
             let panel = PanelModel.shared
             panel.phase = currentPhase
             panel.summaries = snapshots
@@ -299,11 +287,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func resyncAll() {
         runBusy {
-            do {
-                try self.reconcileNow()
-            } catch {
-                Log.error("重新同步失败：\(error.localizedDescription)")
-            }
+            self.reconcileNow()
         }
     }
 
@@ -311,6 +295,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// 获取/更新受管 Sunshine：下载 → 验签 → 停运行栈 → 原子换装 → 重建就绪栈。
     /// tag = nil 跟随最新；force=true（重新获取）语义相同（同 tag 重下）。
+    @MainActor
     private func acquireSunshine(force: Bool) {
         let model = SettingsCoordinator.shared.model
         guard model.acquirePhase == nil else { return }
@@ -320,24 +305,24 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             do {
                 let staged = try await self.sunshineStore.acquire(tag: tag) { phase, done, total in
-                    DispatchQueue.main.async {
+                    Task { @MainActor in
                         model.acquirePhase = phase
                         model.acquireDone = done
                         model.acquireTotal = total
                     }
                 }
                 self.stopRunningStack()
-                DispatchQueue.main.async { model.acquirePhase = .swapping }
+                Task { @MainActor in model.acquirePhase = .swapping }
                 try self.sunshineStore.swapIn(stagedBundle: staged)
                 UserDefaults.standard.set(true, forKey: "sunshine.migrationDone")
                 self.startRunning()
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     model.acquirePhase = nil
                     model.sunshineMessage = "已就绪" + (ManagedSunshineStore.installedVersion().map { " v\($0)" } ?? "")
                     self.refreshScreenModel()
                 }
             } catch {
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     model.acquirePhase = nil
                     model.sunshineMessage = "获取失败：\(error.localizedDescription)"
                     self.refreshScreenModel()
@@ -346,16 +331,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 换装前停机：销屏 + 串行停全部实例 + 清编排栈（回锁定态直至新副本就绪）。
+    /// 换装前停机：销屏 + 串行停 registry 持有的全部实例 + 清编排栈（回锁定态直至新副本就绪）。
+    /// 不以全局 phase 为门——换装可能在部分启动的中间态进入。
     private func stopRunningStack() {
-        guard phase == .running else { return }
         orchestrator?.shutdown()
-        for display in config.displays where display.sunshinePort != nil {
-            if let manager = registry?.managerIfExists(for: display.id) {
-                try? manager.stop()
-            }
-        }
-        try? sunshineManager.stop()
+        registry?.allManagers().forEach { try? $0.stop() }
         DispatchQueue.main.async {
             self.watchdog?.invalidate()
             self.watchdog = nil
@@ -368,6 +348,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     /// 检查更新（手动）：releases/latest 与已装版本比较。
+    @MainActor
     private func checkSunshineUpdates() {
         let model = SettingsCoordinator.shared.model
         model.sunshineMessage = nil
@@ -375,7 +356,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             do {
                 let latest = try await self.sunshineStore.fetchLatest()
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     model.latestKnown = latest
                     let installedTag = ManagedSunshineStore.installedVersion().map { "v" + $0 }
                     switch (ManagedSunshineStore.isReady(), installedTag) {
@@ -390,24 +371,25 @@ final class AppController: NSObject, NSApplicationDelegate {
                     }
                 }
             } catch {
-                DispatchQueue.main.async {
-                    model.sunshineMessage = "检查更新失败：\(error.localizedDescription)"
+                Task { @MainActor in
+                    model.sunshineMessage = "检查更新失败：" + error.localizedDescription
                 }
             }
         }
     }
 
     /// 版本列表加载（版本选择展开时；近 20 条）。
+    @MainActor
     private func loadSunshineReleases() {
         let model = SettingsCoordinator.shared.model
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
                 let releases = try await self.sunshineStore.fetchReleases(limit: 20)
-                DispatchQueue.main.async { model.releases = releases }
+                Task { @MainActor in model.releases = releases }
             } catch {
-                DispatchQueue.main.async {
-                    model.sunshineMessage = "版本列表加载失败：\(error.localizedDescription)"
+                Task { @MainActor in
+                    model.sunshineMessage = "版本列表加载失败：" + error.localizedDescription
                 }
             }
         }
@@ -415,11 +397,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func restartAllInstances() {
         runBusy {
-            try? self.sunshineManager.restart()
-            for display in self.config.displays where display.enabled && display.sunshinePort != nil {
-                if let manager = try? self.registry?.manager(for: display) {
-                    try? manager.restart()
-                }
+            // registry 实际持有的实例串行重启（不按当前配置过滤）
+            for manager in self.registry?.allManagers() ?? [] {
+                try? manager.restart()
             }
         }
     }
@@ -462,8 +442,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 try service.unregister()
             }
         } catch {
-            DispatchQueue.main.async {
-                SettingsCoordinator.shared.model.loginItemAlert = "\(error.localizedDescription)\n\n从 swift run 直接启动无法注册登录项；请先用 scripts/install-app.sh 安装为 App。"
+            let message = error.localizedDescription + "\n\n从 swift run 直接启动无法注册登录项；请先用 scripts/install-app.sh 安装为 App。"
+            Task { @MainActor in
+                SettingsCoordinator.shared.model.loginItemAlert = message
             }
         }
         refreshScreenModel()
@@ -471,6 +452,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     // MARK: - 扩展屏幕管理（SwiftUI 三窗：列表 / 修改 / 配对）
 
+    @MainActor
     private func showSettings(page: SettingsPage? = nil) {
         wireScreenCallbacks()
         refreshScreenModel()
@@ -484,8 +466,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let audio = config.sunshine.disableAudioStreaming
         let login = loginItemEnabled
         let lan = Self.lanAddresses()
-        let primaryCredentialsURL = InstanceWebAPI.primaryWebUICredentialsURL(configPath: config.sunshine.configPath)
-        DispatchQueue.main.async {
+        Task { @MainActor in
             let model = SettingsCoordinator.shared.model
             model.refresh(
                 displays: displays,
@@ -494,31 +475,13 @@ final class AppController: NSObject, NSApplicationDelegate {
                 disableAudioStreaming: audio,
                 loginItemEnabled: login,
                 lanAddresses: lan)
-            model.primaryCredentialsURL = primaryCredentialsURL
             model.sunshineReady = ManagedSunshineStore.isReady()
             model.sunshineInstalledVersion = ManagedSunshineStore.installedVersion()
             model.selectedVersion = self.config.sunshine.selectedVersion
-            model.sunshineConfigPath = Paths.expandTilde(self.config.sunshine.configPath)
-            model.legacySignal = self.hasLegacySunshineSignal()
-                && !UserDefaults.standard.bool(forKey: "sunshine.migrationDone")
         }
     }
 
-    /// 存量 Sunshine 形态检测：旧 config(.imported) 含 binaryPath，或主 conf/凭据目录存在。
-    private func hasLegacySunshineSignal() -> Bool {
-        let fm = FileManager.default
-        for name in ["config.json", "config.json.imported"] {
-            let url = Paths.configURL.deletingLastPathComponent().appendingPathComponent(name)
-            if let data = try? Data(contentsOf: url),
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let sunshine = object["sunshine"] as? [String: Any],
-               sunshine["binaryPath"] != nil {
-                return true
-            }
-        }
-        return fm.fileExists(atPath: Paths.expandTilde(AppConfig().sunshine.configPath))
-    }
-
+    @MainActor
     private func wireScreenCallbacks() {
         let model = SettingsCoordinator.shared.model
         model.callbacks = ScreenCallbacks(
@@ -530,7 +493,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             },
             deleteSlot: { [weak self] display in self?.deleteSlot(display) },
-            resetPrimary: { [weak self] display in self?.resetPrimaryScreen(display) },
             applyEdit: { [weak self] candidate, reportError in
                 self?.applySlotEdit(candidate, reportError: reportError)
             },
@@ -551,10 +513,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                     NSWorkspace.shared.open(url)
                 }
             },
-            restartPrimarySunshine: { [weak self] in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    try? self?.sunshineManager.restart()
-                }
+            resetDefaultSunshineScreen: { [weak self] in
+                self?.resetDefaultSunshineScreenSelection()
             })
         model.sunshineCallbacks = SunshineCallbacks(
             acquire: { [weak self] in self?.acquireSunshine(force: false) },
@@ -566,17 +526,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     SettingsCoordinator.shared.model.selectedVersion = version
                 }
-            },
-            restartPrimary: { [weak self] in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    try? self?.sunshineManager.restart()
-                }
             })
         model.diagnosticsProvider = { [weak self] completion in
             self?.runDiagnostics(completion: completion)
-        }
-        model.sunshineProcessProvider = { [weak self] in
-            self?.sunshineManager.statusLine() ?? "未运行"
         }
         model.permissionProvider = { [weak self] in
             guard let self else { return nil }
@@ -590,12 +542,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func restartSlot(slotID: UUID) {
         runBusy {
-            guard let display = self.config.displays.first(where: { $0.id == slotID }) else { return }
-            if display.sunshinePort == nil {
-                try? self.sunshineManager.restart()
-            } else if let manager = try? self.registry?.manager(for: display) {
-                try? manager.restart()
-            }
+            guard let manager = self.registry?.managerIfExists(for: slotID) else { return }
+            try? manager.restart()
         }
     }
 
@@ -614,7 +562,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if fromMenu {
                     self.setPanelError("切换「\(display.name)」失败：\(error.localizedDescription)")
                 } else {
-                    SettingsCoordinator.shared.model.reportError(display.id, error.localizedDescription)
+                    let message = error.localizedDescription
+                    Task { @MainActor in
+                        SettingsCoordinator.shared.model.reportError(display.id, message)
+                    }
                 }
             }
         }
@@ -622,6 +573,13 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func deleteSlot(_ display: DisplayConfig) {
         runBusy {
+            guard self.config.displays.count > 1 else {
+                let message = "至少保留一块屏幕：全部停用即可，最后一块不可删除"
+                Task { @MainActor in
+                    SettingsCoordinator.shared.model.reportError(display.id, message)
+                }
+                return
+            }
             do {
                 try self.orchestrator?.remove(slotID: display.id)
                 self.store.mutate { config in
@@ -631,54 +589,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 // 编辑窗口监听 displays 变化自动关闭（原 closeEdit 语义）
             } catch {
                 Log.error("删除失败：\(error.localizedDescription)")
-                SettingsCoordinator.shared.model.reportError(display.id, error.localizedDescription)
+                let message = error.localizedDescription
+                Task { @MainActor in
+                    SettingsCoordinator.shared.model.reportError(display.id, message)
+                }
             }
         }
-    }
-
-    /// 首屏重置（卡片动作）：恢复默认名与规格 + 清主实例账号与配对（回全新安装状态）。
-    /// 停用屏只写配置与清凭据，启用后生效；启用屏经 rebuild 联动主实例按值变重启。
-    private func resetPrimaryScreen(_ display: DisplayConfig) {
-        runBusy {
-            do {
-                let defaults = DisplayConfig(
-                    id: display.id,
-                    slotNumber: display.slotNumber,
-                    name: "Moon \(display.slotNumber)",
-                    width: 2560,
-                    height: 1600,
-                    refreshRate: 60,
-                    hiDPI: true,
-                    enabled: display.enabled,
-                    sunshinePort: display.sunshinePort)
-                try ScreenChangeValidator.validate(
-                    defaults, others: self.config.displays.filter { $0.id != display.id })
-                var wasEnabled = false
-                self.store.mutate { config in
-                    guard let idx = config.displays.firstIndex(where: { $0.id == display.id }) else { return }
-                    wasEnabled = config.displays[idx].enabled
-                    config.displays[idx] = defaults
-                }
-                Self.removePrimaryCredentials(configPath: self.config.sunshine.configPath)
-                if wasEnabled {
-                    // conf 值变（sunshine_name / output_name）→ 重启主实例，读已清空凭据 = 新装状态
-                    try self.orchestrator?.rebuild(defaults)
-                } else {
-                    try? self.sunshineManager.stop()
-                }
-            } catch {
-                Log.error("重置失败：\(error.localizedDescription)")
-                SettingsCoordinator.shared.model.reportError(display.id, error.localizedDescription)
-            }
-        }
-    }
-
-    /// 清主实例账号与配对：sunshine_state.json（Web 凭据 + 配对设备）与 credentials/（证书对）。
-    /// 主 Sunshine 重启时自动重建——Moonlight 端已配对设备全部失效，需重新配对。
-    private static func removePrimaryCredentials(configPath: String) {
-        let dir = URL(fileURLWithPath: Paths.expandTilde(configPath)).deletingLastPathComponent()
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("sunshine_state.json"))
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("credentials"))
     }
 
     private func applySlotEdit(_ newDisplay: DisplayConfig, reportError: @escaping (String?) -> Void) {
@@ -760,16 +676,38 @@ final class AppController: NSObject, NSApplicationDelegate {
         return "Moon \(n)"
     }
 
-    /// 端口分配：步进 100 + 占用探测（D3）；被占则继续步进
+    /// 端口分配：步进 100 + 端口族探测（D3）；候选排除默认端口族重叠，族内任一端口被占则继续步进
     private func allocateInstancePort() -> Int? {
-        var taken = Set(config.displays.compactMap(\.sunshinePort))
-        while let port = InstanceConf.PortAllocator.nextFree(taken: taken) {
-            if InstanceConf.isBindable(port) {
-                return port
+        InstanceConf.allocatePort(excluding: Set(config.displays.compactMap(\.sunshinePort)))
+    }
+
+    /// 重置用户默认 Sunshine 的屏幕选择（设置页 Sunshine 页入口；唯一触碰用户默认 conf 的路径）。
+    @MainActor
+    private func resetDefaultSunshineScreenSelection() {
+        let model = SettingsCoordinator.shared.model
+        guard !model.resetDefaultScreenBusy else { return }
+        model.resetDefaultScreenBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: Result<DefaultSunshineReset.Outcome, Error>
+            do {
+                outcome = .success(try DefaultSunshineReset.perform())
+            } catch {
+                outcome = .failure(error)
             }
-            taken.insert(port)
+            Task { @MainActor in
+                model.resetDefaultScreenBusy = false
+                switch outcome {
+                case .success(.changed):
+                    model.resetDefaultScreenMessage =
+                        "已移除 output_name。若 Sunshine 正在运行，请在方便时自行重启 Sunshine。"
+                case .success(.unchanged):
+                    model.resetDefaultScreenMessage = "未发现手动选定的屏幕（无需更改）。"
+                case .failure(let error):
+                    Log.error("重置默认屏幕选择失败：\(error.localizedDescription)")
+                    model.resetDefaultScreenMessage = "重置失败：\(error.localizedDescription)"
+                }
+            }
         }
-        return nil
     }
 
     /// 全部有效 IPv4 地址（回环除外；物理网卡 en* 优先排序，去重保序）。
@@ -851,11 +789,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     fileprivate func reconcileExternally() {
         guard !busy, orchestrator != nil else { return }
         runBusy {
-            do {
-                try self.reconcileNow()
-            } catch {
-                Log.error("收敛失败：\(error.localizedDescription)")
-            }
+            self.reconcileNow()
         }
     }
 
@@ -872,11 +806,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self, !self.busy else { return }
             // 逐槽存活 → 差异收敛只重建丢失槽；逐实例保活（停用屏不拉起）
             self.runBusy {
-                do {
-                    try self.reconcileNow()
-                } catch {
-                    Log.error("看门狗收敛失败：\(error.localizedDescription)")
-                }
+                self.reconcileNow()
                 for display in self.config.displays where display.enabled && display.sunshinePort != nil {
                     if let manager = self.registry?.managerIfExists(for: display.id),
                        manager.statusLine() == "未运行" {

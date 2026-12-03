@@ -26,10 +26,10 @@ final class InstanceConfTests: XCTestCase {
 
     // MARK: - conf 键集（凭据自包含——D4）
 
-    func testFirstScreenYieldsEmptyValues() {
+    func testUnassignedSlotYieldsEmptyValues() {
         let display = DisplayConfig(slotNumber: 1, name: "Moon 1", width: 2560, height: 1600, refreshRate: 60)
         let values = InstanceConf.targetValues(for: display, outputName: 42, audioDisabled: true)
-        XCTAssertTrue(values.isEmpty, "首屏走主 conf，不经实例键集")
+        XCTAssertTrue(values.isEmpty, "未分配端口槽不适用实例键集（迁移残留态，编排层不启实例）")
     }
 
     func testInstanceTargetValuesAreCompleteAndSlotBound() {
@@ -48,10 +48,12 @@ final class InstanceConfTests: XCTestCase {
         XCTAssertEqual(values["credentials_file"], InstanceConf.credentialsFileURL(for: slotID).path)
         XCTAssertEqual(values["file_state"], InstanceConf.credentialsFileURL(for: slotID).path)
         XCTAssertEqual(values["log_path"], InstanceConf.logURL(for: slotID).path)
+        XCTAssertEqual(values["file_apps"], InstanceConf.appsFileURL(for: slotID).path)
         XCTAssertEqual(values["system_tray"], "disabled", "托盘抑制恒写 disabled（上游 system_tray 键）")
         XCTAssertEqual(Set(values.keys), [
             "output_name", "stream_audio", "port", "sunshine_name",
-            "log_path", "pkey", "cert", "credentials_file", "file_state", "system_tray",
+            "log_path", "pkey", "cert", "credentials_file", "file_state",
+            "file_apps", "system_tray",
         ])
         XCTAssertTrue(values["pkey"]!.contains(slotID.uuidString), "凭据必须落在实例目录内（自包含）")
         XCTAssertTrue(values["file_state"]!.contains(slotID.uuidString), "配对状态必须自包含于实例目录（不写 file_state 会落到全局默认路径）")
@@ -140,4 +142,66 @@ final class InstanceConfTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), existing, "已有内容不得覆盖")
     }
 
+    /// 文件存在但损坏 → 抛错停止，不覆盖原文件（配对数据防丢失）。
+    func testEnsureStateFileThrowsOnCorruptContentWithoutOverwrite() throws {
+        let slotID = UUID()
+        let url = InstanceConf.stateFileURL(for: slotID)
+        try Paths.ensureParentDirectory(of: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let corrupt = "{broken json"
+        try corrupt.write(to: url, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try InstanceConf.ensureStateFile(for: slotID))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), corrupt, "损坏文件保留原样")
+    }
+
+    /// 补 uniqueid 保留顶层 Web 凭据字段（state.json 双用途）。
+    func testEnsureStateFileBackfillsUniqueIDKeepingTopLevelCredentials() throws {
+        let slotID = UUID()
+        let url = InstanceConf.stateFileURL(for: slotID)
+        try Paths.ensureParentDirectory(of: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let existing = "{\"username\": \"u\", \"salt\": \"s\", \"password\": \"p\", \"root\": {\"named_devices\": [{\"name\": \"ipad\"}]}}"
+        try existing.write(to: url, atomically: true, encoding: .utf8)
+        try InstanceConf.ensureStateFile(for: slotID)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(object["username"] as? String, "u")
+        XCTAssertEqual(object["password"] as? String, "p")
+        let root = try XCTUnwrap(object["root"] as? [String: Any])
+        XCTAssertEqual(root["uniqueid"] as? String, InstanceConf.uniqueID(for: slotID))
+        XCTAssertNotNil(root["named_devices"], "既有设备记录保留")
+    }
+
+    // MARK: - 端口族（隔离改造）
+
+    func testPortFamilyOverlapsDefault() {
+        XCTAssertTrue(InstanceConf.PortFamily.overlapsDefault(47_989))
+        XCTAssertTrue(InstanceConf.PortFamily.overlapsDefault(47_984), "默认族 -5 偏移重叠")
+        XCTAssertTrue(InstanceConf.PortFamily.overlapsDefault(48_010), "47989+21=48010 属默认族重叠")
+        XCTAssertFalse(InstanceConf.PortFamily.overlapsDefault(48_089))
+        XCTAssertFalse(InstanceConf.PortFamily.overlapsDefault(48_020), "默认族最大偏移 +21=48010，48100 起不重叠")
+    }
+
+    /// allocatePort：候选避开已冻结端口，整族可绑，落在分配器范围内。
+    func testAllocatePortSkipsTakenAndStaysInRange() throws {
+        let allocated = InstanceConf.allocatePort(excluding: [InstanceConf.PortAllocator.firstPort])
+        let port = try XCTUnwrap(allocated)
+        XCTAssertGreaterThanOrEqual(port, InstanceConf.PortAllocator.firstPort)
+        XCTAssertNotEqual(port, InstanceConf.PortAllocator.firstPort)
+        XCTAssertTrue(InstanceConf.PortAllocator.nextFree(taken: [port]) != nil)
+        XCTAssertFalse(InstanceConf.PortFamily.overlapsDefault(port))
+        // 整族空闲（探测自身通过）
+        XCTAssertTrue(InstanceConf.isFamilyBindable(port))
+    }
+
+    /// allocatePort：全部排除 → nil。
+    func testAllocatePortExhaustedReturnsNil() {
+        var taken = Set<Int>()
+        var port = InstanceConf.PortAllocator.firstPort
+        while port <= InstanceConf.PortAllocator.lastPort {
+            taken.insert(port)
+            port += InstanceConf.PortAllocator.step
+        }
+        XCTAssertNil(InstanceConf.allocatePort(excluding: taken))
+    }
 }

@@ -1,5 +1,18 @@
 import Foundation
 
+/// spawn 失败（类型化：编排层按类型给逐槽状态）。
+public enum SunshineSpawnError: LocalizedError {
+    /// 端口族被其他进程占用（不终止占用者、不自动换号；释放后用户点重启重试）。
+    case portBusy(base: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .portBusy(let base):
+            return "端口 \(base) 族被其他进程占用（释放后点「重启串流」重试）"
+        }
+    }
+}
+
 /// 退避重启计算器：5s 起倍增，封顶 60s；运行稳定后可重置。
 public struct RestartBackoff {
     public private(set) var attempt = 0
@@ -23,40 +36,62 @@ public struct RestartBackoff {
 }
 
 /// 以子进程方式管理一个 Sunshine 实例（MoonRise 为父进程）：
-/// 退出连带停止，异常退出退避重启；支持多实例（首屏主 conf + 扩展屏各自独立
-/// conf/二进制副本/日志——D1/D13/D16）。
+/// 退出连带停止，异常退出退避重启；逐槽独立 conf/二进制副本/日志/HOME。
+///
+/// 边界（2026-12 实例隔离改造）：本类只操作自己 spawn 的 Process；
+/// 归属不明的进程一律不发信号——MoonRise 不再扫描、清杀外部 Sunshine。
 ///
 /// TCC 归属：子进程的屏幕捕获/辅助功能按"责任进程"归属 MoonRise.app，
 /// 由 scripts/make-cert.sh 生成的自签代码签名证书（MoonRiseDev）保证
 /// 跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效。
-/// 主实例走受管目录（Paths.managedSunshineExecutableURL，ManagedSunshineStore 落位）。
 public final class ChildProcessSunshineManager: SunshineManaging {
 
     public enum RunState: Equatable {
         case idle
         case running(pid: Int32)
         case crashed(retries: Int)
+        /// 端口族被占用等可重试失败（不进退避，用户释放端口后手动重启）。
+        case failed(String)
     }
 
-    /// 实例名（日志与诊断区分用；首屏 = "Sunshine"，扩展屏 = 屏幕显示名）
+    /// 实例名（日志与诊断区分用；= 屏幕显示名）
     public let label: String
 
     private let queue = DispatchQueue(label: "com.moonrise.sunshine-child")
     private let binPath: String
     private let confPath: String
     private let logURL: URL
+    /// 子进程 HOME（nil = 继承宿主环境；生产路径 = 槽内 home/）。
+    private let homeDirectory: URL?
+    /// 子进程工作目录（nil = 继承宿主当前目录）。
+    private let workingDirectory: URL?
+    /// base 端口（非 nil 时每次实际 spawn 前做端口族预检）。
+    private let basePort: Int?
 
     private var process: Process?
     private var startedAt: Date?
     private var isStopping = false
     private var backoff = RestartBackoff()
     private var runState: RunState = .idle
+    /// 退避重启代际：stop() 递增使已排队的延迟重启失效。
+    private var restartGeneration = 0
 
-    public init(binPath: String, confPath: String, logURL: URL, label: String = "Sunshine") {
+    public init(
+        binPath: String,
+        confPath: String,
+        logURL: URL,
+        label: String = "Sunshine",
+        homeDirectory: URL? = nil,
+        workingDirectory: URL? = nil,
+        basePort: Int? = nil
+    ) {
         self.binPath = binPath
         self.confPath = confPath
         self.logURL = logURL
         self.label = label
+        self.homeDirectory = homeDirectory
+        self.workingDirectory = workingDirectory
+        self.basePort = basePort
         try? Paths.ensureParentDirectory(of: logURL)
     }
 
@@ -73,6 +108,7 @@ public final class ChildProcessSunshineManager: SunshineManaging {
     public func stop() throws {
         // 摘引用在队列内；SIGTERM 与轮询在队列外（避免阻塞 statusLine 等调用）
         let victim: Process? = queue.sync { () -> Process? in
+            restartGeneration += 1   // 使已排队的退避重启失效
             guard let p = process, p.isRunning else {
                 process = nil
                 runState = .idle
@@ -96,12 +132,21 @@ public final class ChildProcessSunshineManager: SunshineManaging {
             runState = .idle
             backoff.reset()
         }
-        ManagedProcessFamily.shared.remove(pid_t(victim.processIdentifier))
     }
 
     public func restart() throws {
         try stop()
         try start()
+    }
+
+    /// 进程活跃（运行中或退避重启排队中）；failed = 不活跃（用户可重试）。
+    public var isActive: Bool {
+        queue.sync {
+            switch runState {
+            case .running, .crashed: return true
+            case .idle, .failed: return false
+            }
+        }
     }
 
     public func statusLine() -> String {
@@ -113,6 +158,8 @@ public final class ChildProcessSunshineManager: SunshineManaging {
                 return "运行中 pid=\(pid)"
             case .crashed(let retries):
                 return "退避重启中（第 \(retries) 次失败）"
+            case .failed(let message):
+                return message
             }
         }
     }
@@ -121,13 +168,11 @@ public final class ChildProcessSunshineManager: SunshineManaging {
 
     private func startLocked() throws {
         if case .running = runState { return }  // 幂等
-        // 外部实例清杀：排除 MoonRise 全家族（兄弟实例同路径副本属正常形态，D16）
-        let foreign = ManagedProcessFamily.shared.foreign(from: SunshineProcessDiscovery.findCandidates())
-        if !foreign.isEmpty {
-            Log.info("[\(label)] 发现外部 Sunshine 实例 \(foreign)，终止后由本 App 接管")
-            for pid in foreign {
-                SunshineProcessDiscovery.terminate(pid: pid, graceSeconds: 3)
-            }
+        // 端口族预检：每次实际 spawn 都做（异常退出后的自动重启同样过检）。
+        if let basePort, !InstanceConf.isFamilyBindable(basePort) {
+            let message = "端口 \(basePort) 族被其他进程占用"
+            runState = .failed(message)
+            throw SunshineSpawnError.portBusy(base: basePort)
         }
         try spawnLocked()
     }
@@ -136,6 +181,16 @@ public final class ChildProcessSunshineManager: SunshineManaging {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binPath)
         p.arguments = [confPath]
+        // 槽内 HOME：Sunshine 按 HOME 派生 appdata（apps.json/封面落槽内）；
+        // 仅覆盖 HOME，其余继承宿主环境（PATH 等供 Sunshine 启动应用命令使用）。
+        if let homeDirectory {
+            var environment = ProcessInfo.processInfo.environment
+            environment["HOME"] = homeDirectory.path
+            p.environment = environment
+        }
+        if let workingDirectory {
+            p.currentDirectoryURL = workingDirectory
+        }
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let handle = try? FileHandle(forWritingTo: logURL) {
             try? handle.seekToEnd()
@@ -149,7 +204,6 @@ public final class ChildProcessSunshineManager: SunshineManaging {
         }
         try p.run()
 
-        ManagedProcessFamily.shared.add(pid_t(p.processIdentifier))
         process = p
         startedAt = spawnTime
         isStopping = false
@@ -158,8 +212,6 @@ public final class ChildProcessSunshineManager: SunshineManaging {
     }
 
     private func handleTermination(process terminated: Process, spawnTime: Date) {
-        let terminatedPID = pid_t(terminated.processIdentifier)
-        ManagedProcessFamily.shared.remove(terminatedPID)
         queue.async { [weak self] in
             guard let self, self.process === terminated else { return }
             self.process = nil
@@ -177,22 +229,15 @@ public final class ChildProcessSunshineManager: SunshineManaging {
                 self.backoff.reset()
             }
 
-            // Sunshine 保存配置时会 fork 新进程再退出旧进程——
-            // 终止孤儿（家族外的 sunshine 进程）并由本 App 重新拉起
-            let orphans = ManagedProcessFamily.shared.foreign(from: SunshineProcessDiscovery.findCandidates())
-            if !orphans.isEmpty {
-                Log.info("[\(self.label)] Sunshine 自我 fork 检测：终止孤儿实例 \(orphans)")
-                for pid in orphans {
-                    SunshineProcessDiscovery.terminate(pid: pid, graceSeconds: 3)
-                }
-            }
-
             let retries = self.backoff.attempt
             let delay = self.backoff.nextDelay()
             self.runState = .crashed(retries: retries)
             Log.info("[\(self.label)] Sunshine 异常退出（code=\(terminated.terminationStatus)），\(Int(delay))s 后重启")
+            let generation = self.restartGeneration
             self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.process == nil, !self.isStopping else { return }
+                guard let self else { return }
+                guard self.restartGeneration == generation,
+                      self.process == nil, !self.isStopping else { return }
                 if case .crashed = self.runState {
                     _ = try? self.spawnLocked()
                 }

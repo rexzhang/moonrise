@@ -13,7 +13,7 @@ public struct DisplayConfig: Codable, Equatable, Sendable, Identifiable {
     public var hiDPI: Bool
     /// 启用开关（停用 = 屏与实例不在运行，配置槽位保留；状态持久化）
     public var enabled: Bool
-    /// 实例 base port；首屏 nil = 主 conf 默认端口。分配后冻结
+    /// 实例 base port（分配后冻结）；nil = 尚未分配（该屏不启实例、不配对）
     public var sunshinePort: Int?
 
     public init(
@@ -69,26 +69,21 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var sunshine: SunshineConfig
 
     public struct SunshineConfig: Codable, Equatable, Sendable {
-        public var autoConfigure: Bool
-        public var configPath: String
-
         /// Sunshine 获取策略："latest"（跟随最新 release）或钉住具体 tag（如 "v2026.1112.40957"）
         public var selectedVersion: String
 
-        /// 启动 Sunshine 时禁用音频串流（sunshine.conf 的 stream_audio），默认开启
+        /// 启动 Sunshine 时禁用音频串流（实例 conf 的 stream_audio），默认开启
         public var disableAudioStreaming: Bool
 
-        public init(autoConfigure: Bool = true, configPath: String = "~/.config/sunshine/sunshine.conf", selectedVersion: String = "latest", disableAudioStreaming: Bool = true) {
-            self.autoConfigure = autoConfigure
-            self.configPath = configPath
+        public init(selectedVersion: String = "latest", disableAudioStreaming: Bool = true) {
             self.selectedVersion = selectedVersion
             self.disableAudioStreaming = disableAudioStreaming
         }
 
+        /// 旧配置中的 autoConfigure / configPath（旧默认实例绑定专用键）只作兼容读取，
+        /// 直接忽略——MoonRise 不再读写用户默认 Sunshine 配置。
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            autoConfigure = try c.decodeIfPresent(Bool.self, forKey: .autoConfigure) ?? true
-            configPath = try c.decodeIfPresent(String.self, forKey: .configPath) ?? "~/.config/sunshine/sunshine.conf"
             selectedVersion = try c.decodeIfPresent(String.self, forKey: .selectedVersion) ?? "latest"
             disableAudioStreaming = try c.decodeIfPresent(Bool.self, forKey: .disableAudioStreaming) ?? true
         }
@@ -98,11 +93,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.displays = displays ?? [DisplayConfig(slotNumber: 1, name: "Moon 1", width: 2560, height: 1600, refreshRate: 60)]
         self.keepHostScaling = keepHostScaling
         self.sunshine = sunshine
-    }
-
-    /// 首个已启用屏（单屏路径使用；多屏编排见 DisplayReconcilePlan）
-    public var primaryDisplay: DisplayConfig? {
-        displays.first { $0.enabled } ?? displays.first
     }
 
     // MARK: - 迁移读取（旧单屏 display 键 → displays 数组，D8）

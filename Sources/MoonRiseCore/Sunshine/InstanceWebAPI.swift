@@ -1,11 +1,13 @@
 import Foundation
 import OSLog
+import Security
 
 /// PIN 提交结果错误。
 public enum InstanceWebAPIError: LocalizedError {
     case noCredentials        // 实例 Web 凭据未预置（用户已自设或实例未就绪）
     case invalidPin
     case http(Int, String)    // 状态码 + 响应体摘录
+    case identityMismatch     // 端口上的服务与该槽受管证书不符（不发送凭据、不写）
 
     public var errorDescription: String? {
         switch self {
@@ -16,15 +18,18 @@ public enum InstanceWebAPIError: LocalizedError {
         case .http(let code, let body):
             let excerpt = body.isEmpty ? "" : "：\(body.prefix(160))"
             return "实例 Web UI 请求失败（HTTP \(code)）\(excerpt)"
+        case .identityMismatch:
+            return "该端口上的服务与本屏受管实例证书不符（可能是其他进程占用了端口），已停止请求"
         }
     }
 }
 
 /// 扩展屏实例的 Sunshine Web UI API（D3/D4）：凭据预置、待配对列表、PIN 提交。
 /// 鉴权 = HTTP Basic；凭据由 MoonRise 随机生成并存实例 credentials/webui.json（0600）。
-/// 自签证书 → 使用不校验证书链的专用会话；请求不带 Origin/Referer 头 → 免 CSRF（confighttp 查证）。
+/// 传输安全：仅连 loopback 的 https://localhost:<base+1>；以槽内受管证书（credentials/cacert.pem）
+/// pin 服务端叶证书——不匹配即取消请求，凭据与写操作绝不发往身份不符的端口；不跟随重定向。
 public enum InstanceWebAPI {
-    /// 实例 Web UI 凭据（MoonRise 生成；主实例不适用）。
+    /// 实例 Web UI 凭据（MoonRise 生成）。
     public struct Credentials: Codable, Equatable {
         public var username: String
         public var password: String
@@ -43,9 +48,9 @@ public enum InstanceWebAPI {
     }
 
     public enum ProbeResult: Equatable {
-        case empty          // 凭据为空（302 → /welcome）
+        case empty          // 凭据为空（预期内的 /welcome 跳转）
         case configured     // 已设凭据（401）
-        case offline        // 不可达
+        case offline        // 不可达 / 身份不符
     }
 
     // MARK: - 路径与端口
@@ -54,14 +59,6 @@ public enum InstanceWebAPI {
 
     public static func webUICredentialsURL(for slotID: UUID) -> URL {
         InstanceConf.credentialsDirectory(for: slotID).appendingPathComponent("webui.json")
-    }
-
-    /// 主实例 Web UI 凭据副本路径（MoonRise 侧；与主 conf 同目录，随首屏重置一并清除）。
-    public static func primaryWebUICredentialsURL(configPath: String) -> URL {
-        URL(fileURLWithPath: Paths.expandTilde(configPath))
-            .deletingLastPathComponent()
-            .appendingPathComponent("credentials")
-            .appendingPathComponent("webui.json")
     }
 
     // MARK: - 纯函数（可测）
@@ -108,37 +105,118 @@ public enum InstanceWebAPI {
         loadCredentials(from: webUICredentialsURL(for: slotID))
     }
 
+    // MARK: - 证书 pin（纯函数，可测）
+
+    /// PEM 证书 → DER 数据（取 ---BEGIN/END--- 之间 base64；解析失败返回 nil）。
+    public static func derCertificateData(fromPEM text: String) -> Data? {
+        let lines = text
+            .components(separatedBy: .newlines)
+            .filter { !$0.contains("-----") }
+        let joined = lines.joined()
+        return Data(base64Encoded: joined)
+    }
+
+    /// 服务端叶证书 DER 是否与期望证书一致。
+    public static func matchesExpectedCertificate(_ serverLeaf: Data, expected: Data?) -> Bool {
+        guard let expected else { return false }
+        return serverLeaf == expected
+    }
+
     // MARK: - 网络
 
     private static let log = Logger(subsystem: "com.rexzhang.moonrise", category: "pairing")
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        let delegate = SelfSignedTrustDelegate()
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-    }()
+    /// 逐槽 Web 连接：一次配对/预置流程共用（停机或重启即整体废弃——证书与端口都锚定该槽该代）。
+    public final class Connection {
+        public let webPort: Int
+        /// 期望的服务端叶证书 DER（槽内 cacert.pem）；缺失 = 无法 pin（全部请求拒绝）。
+        private let expectedCertificate: Data?
+        private let session: URLSession
 
-    private final class SelfSignedTrustDelegate: NSObject, URLSessionDelegate {
+        private enum IdentityError: Error {
+            case mismatch
+        }
+
+        /// - Parameter certURL: 槽内受管证书路径（credentials/cacert.pem）。
+        public init(certURL: URL?, webPort: Int) {
+            self.webPort = webPort
+            if let certURL, let pem = try? String(contentsOf: certURL, encoding: .utf8) {
+                self.expectedCertificate = InstanceWebAPI.derCertificateData(fromPEM: pem)
+            } else {
+                self.expectedCertificate = nil
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 5
+            self.session = URLSession(configuration: config, delegate: PinnedTrustDelegate(expected: expectedCertificate), delegateQueue: nil)
+        }
+
+        /// 槽内证书不可用（缺失/损坏）——该连接整体不可用，一切请求都不该发起。
+        public var isPinned: Bool { expectedCertificate != nil }
+
+        /// 仅允许 loopback HTTPS 目标（TLS pin 之外的第二道门）。
+        static func isLoopbackTarget(_ url: URL) -> Bool {
+            guard url.scheme == "https" else { return false }
+            let host = url.host ?? ""
+            return host == "localhost" || host == "127.0.0.1" || host == "::1"
+        }
+
+        func data(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            guard let url = request.url, Self.isLoopbackTarget(url), isPinned else {
+                throw InstanceWebAPIError.identityMismatch
+            }
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw InstanceWebAPIError.http(0, "")
+            }
+            return (data, http)
+        }
+
+    }
+
+    /// 逐槽 pin 信任代理：叶证书与槽内受管证书逐字节比对；不匹配即取消（请求失败，不发凭据）。
+    private final class PinnedTrustDelegate: NSObject, URLSessionDelegate {
+        private let expected: Data?
+
+        init(expected: Data?) {
+            self.expected = expected
+            super.init()
+        }
+
         func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-               let trust = challenge.protectionSpace.serverTrust {
-                completionHandler(.useCredential, URLCredential(trust: trust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let trust = challenge.protectionSpace.serverTrust else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
             }
+            if let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+               let leaf = chain.first,
+               let leafData = SecCertificateCopyData(leaf) as Data?,
+               InstanceWebAPI.matchesExpectedCertificate(leafData, expected: expected) {
+                // 证书匹配即采信；不追加系统链校验（受管自签 CA 本就不在系统链内）
+                completionHandler(.useCredential, URLCredential(trust: trust))
+                return
+            }
+            InstanceWebAPI.log.error("Web UI 服务端证书与本槽受管证书不符，取消请求")
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+
+        /// 不跟随重定向：302 由调用方按响应状态解读（/welcome = 凭据为空）。
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
         }
     }
 
     /// GET /api/pin（不带凭据）：401 = 已设凭据；302 → /welcome = 凭据为空；其余 = 离线。
-    public static func probeWebUI(webPort: Int) async -> ProbeResult {
-        guard let url = URL(string: "https://localhost:\(webPort)/api/pin") else { return .offline }
+    public static func probeWebUI(connection: Connection) async -> ProbeResult {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/pin") else { return .offline }
         var request = URLRequest(url: url)
         request.timeoutInterval = 3
         do {
-            let (_, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return .offline }
+            let (_, http) = try await connection.data(request)
             if http.statusCode == 401 { return .configured }
             if (300..<400).contains(http.statusCode) || http.url?.path == "/welcome" { return .empty }
             return .offline
@@ -148,20 +226,20 @@ public enum InstanceWebAPI {
     }
 
     /// 预置凭据（D4）：等待 web 就绪（timeout 内），凭据为空则 POST /api/password 写入随机凭据并落盘。
-    /// credentialsURL 为 MoonRise 侧凭据副本路径（实例 credentials/webui.json 或主实例同目录 webui.json）。
+    /// credentialsURL 为槽内凭据副本路径（实例 credentials/webui.json）。
     /// 返回：已预置凭据（含本次预置）；nil = 用户已自设凭据（无副本但 401）或超时离线 → 降级走 Web UI。
-    public static func provisionCredentialsIfNeeded(credentialsURL: URL, webPort: Int, timeout: TimeInterval = 12) async -> Credentials? {
+    public static func provisionCredentialsIfNeeded(connection: Connection, credentialsURL: URL, timeout: TimeInterval = 12) async -> Credentials? {
         if let existing = loadCredentials(from: credentialsURL) {
             return existing
         }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            switch await probeWebUI(webPort: webPort) {
+            switch await probeWebUI(connection: connection) {
             case .configured:
                 return nil   // 用户已自设凭据 → 降级
             case .empty:
                 let credentials = generateCredentials()
-                if await setPassword(credentials, webPort: webPort) {
+                if await setPassword(connection: connection, credentials: credentials) {
                     try? saveCredentials(credentials, to: credentialsURL)
                     return credentials
                 }
@@ -173,8 +251,8 @@ public enum InstanceWebAPI {
         return nil
     }
 
-    private static func setPassword(_ credentials: Credentials, webPort: Int) async -> Bool {
-        guard let url = URL(string: "https://localhost:\(webPort)/api/password") else { return false }
+    static func setPassword(connection: Connection, credentials: Credentials) async -> Bool {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/password") else { return false }
         let body: [String: String] = [
             "currentUsername": "",
             "currentPassword": "",
@@ -188,25 +266,23 @@ public enum InstanceWebAPI {
         request.httpBody = try? JSONEncoder().encode(body)
         request.timeoutInterval = 5
         do {
-            let (_, response) = try await session.data(for: request)
-            return (response as? HTTPURLResponse)?.statusCode == 200
+            let (_, http) = try await connection.data(request)
+            return http.statusCode == 200
         } catch {
             return false
         }
     }
 
     /// 待配对设备列表。凭据缺失抛 noCredentials。
-    public static func pendingPairings(credentials: Credentials?, webPort: Int) async throws -> [PendingPairing] {
+    public static func pendingPairings(connection: Connection, credentials: Credentials?) async throws -> [PendingPairing] {
         guard let credentials else { throw InstanceWebAPIError.noCredentials }
-        guard let url = URL(string: "https://localhost:\(webPort)/api/pin") else {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/pin") else {
             throw InstanceWebAPIError.http(0, "")
         }
-        let (data, response) = try await session.data(for: makeRequest("GET", url, credentials: credentials))
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: data, encoding: .utf8) ?? ""
-            log.error("待配对列表请求失败：HTTP \(code) \(body.prefix(120), privacy: .public)")
-            throw InstanceWebAPIError.http(code, body)
+        let (data, http) = try await connection.data(makeRequest("GET", url, credentials: credentials))
+        guard http.statusCode == 200 else {
+            log.error("待配对列表请求失败：HTTP \(http.statusCode) \(String(data: data, encoding: .utf8)?.prefix(120) ?? "", privacy: .public)")
+            throw InstanceWebAPIError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
         let pairings = parsePendingPairings(data)
         log.info("待配对设备 \(pairings.count) 个：\(pairings.map { "\($0.name)@\($0.address)" }.joined(separator: ", "), privacy: .public)")
@@ -214,29 +290,27 @@ public enum InstanceWebAPI {
     }
 
     /// 取消待配对会话（配对失败后清理残留）。
-    public static func cancelPairing(credentials: Credentials, webPort: Int, pairingID: String) async throws {
-        guard let url = URL(string: "https://localhost:\(webPort)/api/pin") else {
+    public static func cancelPairing(connection: Connection, credentials: Credentials, pairingID: String) async throws {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/pin") else {
             throw InstanceWebAPIError.http(0, "")
         }
         var request = makeRequest("DELETE", url, credentials: credentials)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONEncoder().encode(["pairing_id": pairingID])
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: data, encoding: .utf8) ?? ""
-            log.error("取消配对失败：HTTP \(code) \(body.prefix(120), privacy: .public)")
-            throw InstanceWebAPIError.http(code, body)
+        let (data, http) = try await connection.data(request)
+        guard http.statusCode == 200 else {
+            log.error("取消配对失败：HTTP \(http.statusCode) \(String(data: data, encoding: .utf8)?.prefix(120) ?? "", privacy: .public)")
+            throw InstanceWebAPIError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
         log.info("已取消配对会话 \(pairingID, privacy: .public)")
     }
 
     /// 提交 PIN。Sunshine 的 POST /api/pin 会阻塞到客户端三步握手（challenge → secret）完成才返回，
     /// 响应体 {"status": true|false} 即最终配对结果；请求超时需盖过服务端 ping_timeout（默认 30s）。
-    public static func submitPin(credentials: Credentials, webPort: Int, pairingID: String, name: String, pin: String) async throws -> Bool {
+    public static func submitPin(connection: Connection, credentials: Credentials, pairingID: String, name: String, pin: String) async throws -> Bool {
         log.info("PIN 提交：pairing_id=\(pairingID, privacy: .public) name=\(name, privacy: .public) pin=\(pin, privacy: .public)")
         guard isValidPin(pin) else { throw InstanceWebAPIError.invalidPin }
-        guard let url = URL(string: "https://localhost:\(webPort)/api/pin") else {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/pin") else {
             throw InstanceWebAPIError.http(0, "")
         }
         let body: [String: String] = ["name": name, "pairing_id": pairingID, "pin": pin]
@@ -244,10 +318,7 @@ public enum InstanceWebAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 35
         request.httpBody = try? JSONEncoder().encode(body)
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw InstanceWebAPIError.http(0, "")
-        }
+        let (data, http) = try await connection.data(request)
         let responseText = String(data: data, encoding: .utf8) ?? ""
         log.info("PIN 提交响应：HTTP \(http.statusCode) \(responseText.prefix(200), privacy: .public)")
         guard http.statusCode == 200 else {
@@ -263,7 +334,7 @@ public enum InstanceWebAPI {
         // （配对会话在成功与失败时都会被移出待配对列表，不能用"会话消失"推断成功）
         for _ in 0..<10 {
             try? await Task.sleep(for: .seconds(1))
-            if await isClientPaired(credentials: credentials, webPort: webPort, name: name) {
+            if await isClientPaired(connection: connection, credentials: credentials, name: name) {
                 log.info("已配对设备列表出现 \(name, privacy: .public)，判定成功")
                 return true
             }
@@ -273,15 +344,13 @@ public enum InstanceWebAPI {
     }
 
     /// 已配对设备名列表（GET /api/clients/list → {"named_certs": [{"name", "uuid", "enabled"}]}）。
-    public static func pairedClientNames(credentials: Credentials, webPort: Int) async throws -> [String] {
-        guard let url = URL(string: "https://localhost:\(webPort)/api/clients/list") else {
+    public static func pairedClientNames(connection: Connection, credentials: Credentials) async throws -> [String] {
+        guard let url = URL(string: "https://localhost:\(connection.webPort)/api/clients/list") else {
             throw InstanceWebAPIError.http(0, "")
         }
-        let (data, response) = try await session.data(for: makeRequest("GET", url, credentials: credentials))
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw InstanceWebAPIError.http(code, body)
+        let (data, http) = try await connection.data(makeRequest("GET", url, credentials: credentials))
+        guard http.statusCode == 200 else {
+            throw InstanceWebAPIError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
         return parseClientNames(data)
     }
@@ -296,8 +365,8 @@ public enum InstanceWebAPI {
         return clients.compactMap(\.name)
     }
 
-    private static func isClientPaired(credentials: Credentials, webPort: Int, name: String) async -> Bool {
-        (try? await pairedClientNames(credentials: credentials, webPort: webPort))?.contains(name) ?? false
+    private static func isClientPaired(connection: Connection, credentials: Credentials, name: String) async -> Bool {
+        (try? await pairedClientNames(connection: connection, credentials: credentials))?.contains(name) ?? false
     }
 
     // MARK: - 私有

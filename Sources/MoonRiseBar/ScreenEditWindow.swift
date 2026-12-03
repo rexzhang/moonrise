@@ -67,10 +67,6 @@ struct ScreenEditView: View {
         return false
     }
 
-    private var isPrimary: Bool {
-        original?.sunshinePort == nil
-    }
-
     private var disabledScreen: Bool {
         original?.enabled == false
     }
@@ -138,7 +134,7 @@ struct ScreenEditView: View {
                 Button("取消") { onClose() }
                 Button(applyTitle) { apply() }
                     .keyboardShortcut(.return)
-                    .buttonStyle(.borderedProminent)
+                    .prominentGlassButton()
             }
         }
         .padding(16)

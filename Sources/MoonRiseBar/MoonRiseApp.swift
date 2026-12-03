@@ -6,6 +6,7 @@ import AppKit
 import MoonRiseCore
 
 /// 菜单面板可观察状态：AppController 经 syncPanel 主线程推送（真源在 AppController）。
+@MainActor
 final class PanelModel: ObservableObject {
     static let shared = PanelModel()
     @Published var phase: AppController.Phase = .starting
@@ -95,7 +96,7 @@ struct MoonRiseApp: App {
         let enabledCount = summaries.filter(\.enabled).count
         let streamingCount = summaries.filter { $0.state == .streaming }.count
         let instancesTotal = summaries.filter { $0.enabled }.count
-        let instancesRunning = summaries.filter { $0.enabled && $0.instanceStatus != "未运行" }.count
+        let instancesRunning = summaries.filter { $0.enabled && $0.instanceRunning }.count
         return "\(enabledCount) 屏 · 串流 \(streamingCount) · 实例 \(instancesRunning)/\(instancesTotal)"
     }
 }
@@ -152,17 +153,27 @@ struct PairingWindowRootView: View {
 
     var body: some View {
         if let slotID, let display = model.displays.first(where: { $0.id == slotID }) {
-            PairingView(
-                slotID: display.id,
-                screenName: display.name,
-                webPort: (display.sunshinePort ?? 47989) + 1,
-                isPrimary: display.sunshinePort == nil,
-                credentialsURL: display.sunshinePort == nil
-                    ? model.primaryCredentialsURL ?? InstanceWebAPI.primaryWebUICredentialsURL(
-                        configPath: AppConfig().sunshine.configPath)
-                    : InstanceWebAPI.webUICredentialsURL(for: display.id),
-                onClose: { dismiss() })
-                .navigationTitle("配对 — \(display.name)")
+            if let port = display.sunshinePort {
+                PairingView(
+                    slotID: display.id,
+                    screenName: display.name,
+                    webPort: InstanceWebAPI.webPort(base: port),
+                    port: port,
+                    lanAddresses: model.lanAddresses,
+                    certURL: InstanceConf.credentialsDirectory(for: display.id)
+                        .appendingPathComponent("cacert.pem"),
+                    credentialsURL: InstanceWebAPI.webUICredentialsURL(for: display.id),
+                    onClose: { dismiss() })
+                    .navigationTitle("配对 — \(display.name)")
+            } else {
+                VStack(spacing: 10) {
+                    Text("该屏尚未分配实例端口（暂不可配对）")
+                        .foregroundColor(.secondary)
+                    Button("关闭") { dismiss() }
+                }
+                .padding(20)
+                .frame(width: 280)
+            }
         } else {
             VStack(spacing: 10) {
                 Text("该屏幕不存在或已被删除")

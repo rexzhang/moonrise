@@ -48,8 +48,6 @@ struct ScreenCallbacks {
     var restartSlot: ((UUID) -> Void)?
     var openWebUI: ((Int) -> Void)?
     var deleteSlot: ((DisplayConfig) -> Void)?
-    /// 首屏重置（恢复默认名与规格 + 清主实例账号与配对，回全新安装状态）。
-    var resetPrimary: ((DisplayConfig) -> Void)?
     /// 应用修改（结果回调：非 nil = 失败原因就地报错；nil = 成功，窗口自行关闭）。
     var applyEdit: ((DisplayConfig, @escaping (String?) -> Void) -> Void)?
     /// 应用添加（结果回调语义同上；编号/命名/端口由 AppController 分配）。
@@ -62,7 +60,8 @@ struct ScreenCallbacks {
     var requestCapturePermission: (() -> Void)?
     var requestInputControlPermission: (() -> Void)?
     var openCaptureSystemSettings: (() -> Void)?
-    var restartPrimarySunshine: (() -> Void)?
+    /// 重置用户默认 Sunshine 的屏幕选择（移除默认 conf 的 output_name；需用户确认）。
+    var resetDefaultSunshineScreen: (() -> Void)?
 }
 
 /// Sunshine 页行内动作接线（AppController 组装）。
@@ -77,8 +76,6 @@ struct SunshineCallbacks {
     var loadReleases: (() -> Void)?
     /// 版本选择变更（写入 store.selectedVersion）。
     var setSelectedVersion: ((String) -> Void)?
-    /// 重启主实例（编码器探测未通过等场景的补救动作）。
-    var restartPrimary: (() -> Void)?
 }
 
 /// 权限页状态快照（主线程每秒采集）。
@@ -89,6 +86,7 @@ struct PermissionStatusSnapshot {
 
 // MARK: - 状态模型
 
+@MainActor
 final class SettingsModel: ObservableObject {
     @Published var page: SettingsPage = .screens
     @Published var displays: [DisplayConfig] = []
@@ -103,12 +101,12 @@ final class SettingsModel: ObservableObject {
     var diagnosticsProvider: ((@escaping ([DiagnosticsModel.CheckSection]) -> Void) -> Void)?
     /// 权限页数据源（AppController 提供，主线程采集）。
     var permissionProvider: (() -> PermissionStatusSnapshot?)?
-    /// Sunshine 页进程状态源（AppController 提供，页面每秒拉取）。
-    var sunshineProcessProvider: (() -> String)?
+    /// 权限页快照（模型按秒轮询刷新，视图只读）。
+    @Published var permissionSnapshot = PermissionStatusSnapshot(
+        captureGranted: false, inputGranted: false)
+    private var permissionPollTask: Task<Void, Never>?
     /// 当前页实测内容高度（页面直报；preference 不穿透 TabView，根视图据此定窗口高）。
     @Published var pageContentHeight: CGFloat = 0
-    /// 主实例 Web UI 凭据副本路径（配对窗口首屏接管用；AppController 按当前 configPath 注入）。
-    var primaryCredentialsURL: URL?
     // MARK: Sunshine 页状态（refreshScreenModel / acquire 流程驱动）
     @Published var sunshineReady = true
     @Published var sunshineInstalledVersion: String?
@@ -119,20 +117,18 @@ final class SettingsModel: ObservableObject {
     @Published var acquireDone: Int64 = 0
     @Published var acquireTotal: Int64 = 0
     @Published var sunshineMessage: String?
-    @Published var legacySignal = false
-    /// 主 conf 展开路径（信息区展示用）。
-    @Published var sunshineConfigPath = ""
+    /// 重置默认 Sunshine 屏幕选择：执行中（本按钮禁用）与结果消息（该行 .alert 呈现）。
+    @Published var resetDefaultScreenBusy = false
+    @Published var resetDefaultScreenMessage: String?
     /// 登录项设置失败弹窗文案（通用页 .alert 呈现）。
     @Published var loginItemAlert: String?
     var sunshineCallbacks = SunshineCallbacks()
 
     func reportContentSize(_ size: CGSize, for page: SettingsPage) {
         guard size.height.isFinite, size.height > 0 else { return }
-        DispatchQueue.main.async { [weak self] in
-            // 只收当前页报告：切页瞬间旧页的迟到布局报告不得覆盖新页高度
-            guard self?.page == page else { return }
-            self?.pageContentHeight = size.height
-        }
+        // 只收当前页报告：切页瞬间旧页的迟到布局报告不得覆盖新页高度
+        guard self.page == page else { return }
+        pageContentHeight = size.height
     }
 
     func refresh(displays: [DisplayConfig],
@@ -141,26 +137,45 @@ final class SettingsModel: ObservableObject {
                  disableAudioStreaming: Bool,
                  loginItemEnabled: Bool,
                  lanAddresses: [String]) {
-        DispatchQueue.main.async { [weak self] in
-            self?.displays = displays
-            self?.summaries = summaries
-            self?.keepHostScaling = keepHostScaling
-            self?.disableAudioStreaming = disableAudioStreaming
-            self?.loginItemEnabled = loginItemEnabled
-            self?.lanAddresses = lanAddresses
-        }
+        self.displays = displays
+        self.summaries = summaries
+        self.keepHostScaling = keepHostScaling
+        self.disableAudioStreaming = disableAudioStreaming
+        self.loginItemEnabled = loginItemEnabled
+        self.lanAddresses = lanAddresses
     }
 
     func summary(for slotID: UUID) -> AppController.ScreenSummary? {
         summaries.first { $0.slotID == slotID }
     }
 
+    /// 权限快照轮询（权限页生命周期驱动；采集节奏归 store，视图只渲染）。
+    func startPermissionPolling() {
+        permissionPollTask?.cancel()
+        permissionPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.refreshPermissionSnapshot()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    func stopPermissionPolling() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
+    }
+
+    private func refreshPermissionSnapshot() {
+        if let snapshot = permissionProvider?() {
+            permissionSnapshot = snapshot
+        }
+    }
+
     /// 行内动作失败：卡片内就地错误行，保留至下次动作或 5s。
     func reportError(_ slotID: UUID, _ message: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.errors[slotID] = message
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+        errors[slotID] = message
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
             if self?.errors[slotID] == message {
                 self?.errors[slotID] = nil
             }
@@ -174,6 +189,7 @@ final class SettingsModel: ObservableObject {
 /// 场景窗口出现时打上 moonrise. 标识（激活策略判定与居中观察者靠它过滤）；设置窗口高度
 /// 跟随当前页实测内容（Settings 场景窗口不随内容理想尺寸重排，须 setFrame）；最后一个
 /// 窗口关闭后回到纯菜单栏形态。
+@MainActor
 final class SettingsCoordinator {
     static let shared = SettingsCoordinator()
     let model = SettingsModel()
@@ -192,7 +208,11 @@ final class SettingsCoordinator {
         // 设置窗口高度跟随页内容（页切换 / 行内内容变化）
         model.$pageContentHeight
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncSettingsWindowSize() }
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncSettingsWindowSize()
+                }
+            }
             .store(in: &heightCancellables)
         // 场景窗口可见时登记：SwiftUI 场景窗口自带 identifier，不能靠 nil 判定——
         // 设置窗口未在显示时，首个新出现的 titled 窗口即设置窗口；其余未带 moonrise.
@@ -200,62 +220,92 @@ final class SettingsCoordinator {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self, let window = note.object as? NSWindow,
-                  window.occlusionState.contains(.visible),
-                  window.styleMask.contains(.titled) else { return }
-            if window !== self.settingsWindow, self.settingsWindow?.isVisible != true {
-                window.identifier = NSUserInterfaceItemIdentifier("moonrise.settings")
-                self.settingsWindow = window
-                centerOnMainScreen(window)
-                self.syncSettingsWindowSize()
-                self.onSettingsShown?()
-                raiseToFront(window)
-                if let page = self.pendingPage {
-                    self.pendingPage = nil
-                    self.model.page = page
-                    // 场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——再补一次
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                        self?.model.page = page
-                    }
-                }
-                return
-            }
-            if window.identifier?.rawValue.hasPrefix("moonrise.") != true {
-                window.identifier = NSUserInterfaceItemIdentifier("moonrise.scene")
-                centerOnMainScreen(window)
-                // 子窗前置时设置窗回常态层级，避免浮层压住子窗
-                settingsWindow?.level = .normal
-                raiseToFront(window)
+            MainActor.assumeIsolated {
+                self?.handleOcclusionChange(note)
             }
         })
         // 项目 UI 标准：窗口尺寸变化（内容驱动）后自动居中（用户改宽的设置窗口不干预）。
         observers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didResizeNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let window = note.object as? NSWindow,
-                  window.identifier?.rawValue.hasPrefix("moonrise.") == true,
-                  window.isVisible else { return }
-            if window === self?.settingsWindow, abs(window.frame.width - 780) > 1 { return }
-            centerOnMainScreen(window)
+            MainActor.assumeIsolated {
+                self?.handleWindowResize(note)
+            }
         })
         // 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）
         observers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let window = note.object as? NSWindow,
-                  window === self?.settingsWindow else { return }
-            window.level = .normal
+            MainActor.assumeIsolated {
+                self?.handleWindowBecomeKey(note)
+            }
         })
         // 最后一个 MoonRise 窗口关闭 → 回到纯菜单栏形态（.accessory）。
         observers.append(NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let closing = note.object as? NSWindow else { return }
-            // willClose 时窗口仍标记可见——异步等关闭完成后检查
-            DispatchQueue.main.async {
-                self?.updateActivationPolicy(excluding: closing)
+            MainActor.assumeIsolated {
+                // willClose 时窗口仍标记可见——异步等关闭完成后检查
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.updateActivationPolicy(excluding: self.closingWindow(from: note))
+                    }
+                }
             }
         })
+    }
+
+    /// occlusion 登记与场景子窗识别（主线程；见 init 注册处）。
+    private func handleOcclusionChange(_ note: Notification) {
+        guard let window = note.object as? NSWindow,
+              window.occlusionState.contains(.visible),
+              window.styleMask.contains(.titled) else { return }
+        if window !== settingsWindow, settingsWindow?.isVisible != true {
+            window.identifier = NSUserInterfaceItemIdentifier("moonrise.settings")
+            settingsWindow = window
+            centerOnMainScreen(window)
+            syncSettingsWindowSize()
+            onSettingsShown?()
+            raiseToFront(window)
+            if let page = pendingPage {
+                pendingPage = nil
+                model.page = page
+                // 场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——再补一次
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    self?.model.page = page
+                }
+            }
+            return
+        }
+        if window.identifier?.rawValue.hasPrefix("moonrise.") != true {
+            window.identifier = NSUserInterfaceItemIdentifier("moonrise.scene")
+            centerOnMainScreen(window)
+            // 子窗前置时设置窗回常态层级，避免浮层压住子窗
+            settingsWindow?.level = .normal
+            raiseToFront(window)
+        }
+    }
+
+    /// 窗口尺寸变化（内容驱动）后自动居中。
+    private func handleWindowResize(_ note: Notification) {
+        guard let window = note.object as? NSWindow,
+              window.identifier?.rawValue.hasPrefix("moonrise.") == true,
+              window.isVisible else { return }
+        if window === settingsWindow, abs(window.frame.width - 780) > 1 { return }
+        centerOnMainScreen(window)
+    }
+
+    /// 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）。
+    private func handleWindowBecomeKey(_ note: Notification) {
+        guard let window = note.object as? NSWindow,
+              window === settingsWindow else { return }
+        window.level = .normal
+    }
+
+    /// 从 willClose 通知提取关闭中的窗口。
+    private func closingWindow(from note: Notification) -> NSWindow? {
+        note.object as? NSWindow
     }
 
     deinit {
@@ -494,8 +544,7 @@ struct SettingsGroupBox<Content: View>: View {
                 .font(.subheadline).fontWeight(.semibold)
                 .foregroundColor(.secondary)
             VStack(spacing: 0) { content }
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+                .glassSurface(cornerRadius: 10)
         }
     }
 }
@@ -515,7 +564,7 @@ struct GeneralPageView: View {
             }
             SettingsGroupBox(title: "串流") {
                 RichRow(symbol: "speaker.slash", title: "禁用音频串流",
-                        detail: "同步写入主 conf 与全部实例 conf（值变才重启）") {
+                        detail: "同步写入全部实例 conf（值变才重启该实例）") {
                     Toggle("", isOn: audioBinding).labelsHidden().toggleStyle(.switch)
                 }
             }
@@ -587,20 +636,14 @@ struct SunshinePageView: View {
     @ObservedObject var model: SettingsModel
     /// 版本列表是否已加载（展开选择时拉取一次）
     @State private var releasesLoaded = false
-    @State private var processStatus = ""
-    private let processHeartbeat = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// 重置默认 Sunshine 屏幕选择的确认弹窗。
+    @State private var showResetDefaultScreenAlert = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if model.legacySignal, !model.sunshineReady {
-                Label("检测到既有 Sunshine 配置与凭据（~/.config/sunshine/），获取后将原样沿用，配对不受影响。", systemImage: "tray.full")
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.1)))
-            }
             statusSection
             versionSection
+            defaultSunshineSection
             sunshineInfoSection
             if model.acquirePhase != nil {
                 progressSection
@@ -625,17 +668,23 @@ struct SunshinePageView: View {
             releasesLoaded = true
             model.sunshineCallbacks.loadReleases?()
         }
-        .onAppear {
-            refreshDynamic()
+        .alert("重置 Sunshine 的默认屏幕？", isPresented: $showResetDefaultScreenAlert) {
+            Button("取消", role: .cancel) {}
+            Button("重置屏幕选择") { model.callbacks.resetDefaultSunshineScreen?() }
+        } message: {
+            Text("将移除 \(DefaultSunshineReset.displayPath) 中手动选定的串流屏幕（output_name），其余设置不变。Sunshine 之后自行选择默认屏幕；请勿在 Sunshine Web UI 同时保存配置。")
         }
-        .onReceive(processHeartbeat) { _ in
-            refreshDynamic()
+        .alert("重置 Sunshine 的默认屏幕", isPresented: resetMessageBinding) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(model.resetDefaultScreenMessage ?? "")
         }
     }
 
-    /// 进程状态每秒拉取（轻量、主线程安全）。
-    private func refreshDynamic() {
-        processStatus = model.sunshineProcessProvider?() ?? ""
+    private var resetMessageBinding: Binding<Bool> {
+        Binding(
+            get: { model.resetDefaultScreenMessage != nil },
+            set: { if !$0 { model.resetDefaultScreenMessage = nil } })
     }
 
     private var statusSection: some View {
@@ -651,12 +700,17 @@ struct SunshinePageView: View {
                     Text("未安装").font(.callout).foregroundColor(.secondary)
                 }
             }
-            Divider()
-            RichRow(symbol: "bolt.horizontal",
-                    title: "进程",
-                    detail: processStatus.isEmpty ? "—" : processStatus) {
-                Button("重启") { model.sunshineCallbacks.restartPrimary?() }
-                    .disabled(model.acquirePhase != nil)
+        }
+    }
+
+    /// 用户默认 Sunshine（MoonRise 不托管）：仅提供屏幕选择重置，不启动/重启/停止它。
+    private var defaultSunshineSection: some View {
+        SettingsGroupBox(title: "Sunshine 默认实例") {
+            RichRow(symbol: "display",
+                    title: "重置 Sunshine 的默认屏幕",
+                    detail: "移除默认 conf 中手动选定的串流屏幕（output_name），恢复由 Sunshine 自动选择；不影响其他设置、凭据与配对，也不重启 Sunshine") {
+                Button("重置…") { showResetDefaultScreenAlert = true }
+                    .disabled(model.resetDefaultScreenBusy)
             }
         }
     }
@@ -693,7 +747,7 @@ struct SunshinePageView: View {
                         : "下载所选版本并安装为受管副本") {
                 HStack(spacing: 8) {
                     Button(model.sunshineReady ? "更新" : "获取") { model.sunshineCallbacks.acquire?() }
-                        .buttonStyle(.borderedProminent)
+                        .prominentGlassButton()
                         .disabled(model.acquirePhase != nil)
                     Button("重新获取") { model.sunshineCallbacks.refetch?() }
                         .disabled(model.sunshineReady != true || model.acquirePhase != nil)
@@ -726,8 +780,6 @@ struct SunshinePageView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     infoRow("受管 bundle", Paths.managedSunshineBundleURL.path)
                     infoRow("可执行文件", Paths.managedSunshineExecutableURL.path)
-                    infoRow("主 conf", model.sunshineConfigPath)
-                    infoRow("主实例日志", Paths.stateDirectory.appendingPathComponent("sunshine-child.log").path)
                     infoRow("本机架构", ManagedSunshineStore.archAssetName)
                     infoRow("托盘", "system_tray = disabled（已抑制）")
                     ForEach(model.summaries.sorted { $0.slotNumber < $1.slotNumber }) { summary in
@@ -735,15 +787,13 @@ struct SunshinePageView: View {
                             .font(.callout).fontWeight(.semibold)
                             .foregroundColor(.accentColor)
                             .padding(.top, 6)
-                        infoRow("conf", summary.port == nil
-                            ? model.sunshineConfigPath
-                            : InstanceConf.confURL(for: summary.slotID).path)
-                        infoRow("日志", summary.port == nil
-                            ? Paths.stateDirectory.appendingPathComponent("sunshine-child.log").path
-                            : InstanceConf.logURL(for: summary.slotID).path)
-                        infoRow("端口族", summary.port == nil
-                            ? "47989（配对）· 47990（Web UI）· 48010（RTSP）"
-                            : "\(summary.port!)（配对）· \(summary.port! + 1)（Web UI）· \(summary.port! + 21)（RTSP）")
+                        infoRow("conf", InstanceConf.confURL(for: summary.slotID).path)
+                        infoRow("日志", InstanceConf.logURL(for: summary.slotID).path)
+                        if let port = summary.port {
+                            infoRow("端口族", "\(port)（配对）· \(port + 1)（Web UI）· \(port + 21)（RTSP）")
+                        } else {
+                            infoRow("端口族", "未分配")
+                        }
                         infoRow("output_name", summary.displayID.map(String.init) ?? "（无）")
                     }
                 }
@@ -817,54 +867,58 @@ struct ScreensPageView: View {
                             Button("打开 Sunshine 页") {
                                 model.page = .sunshine
                             }
-                            .buttonStyle(.borderedProminent)
+                            .prominentGlassButton()
                         }
                         .padding(24)
+                        .glassSurface(cornerRadius: 16)
                     }
                 }
             }
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ipSection
-            HStack {
-                Text("状态每秒自动刷新")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button("添加屏幕…") {
-                    Log.info("添加屏幕：openWindow(moonrise.add) 调用")
-                    openWindow(id: "moonrise.add")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.sunshineReady)
-            }
-            let sorted = model.displays.sorted { $0.slotNumber < $1.slotNumber }
-            if sorted.isEmpty {
-                emptyState
-            }
-            ForEach(sorted) { display in
-                ScreenCard(
-                    display: display,
-                    summary: model.summary(for: display.id),
-                    error: model.errors[display.id],
-                    callbacks: model.callbacks,
-                    openWindow: openWindow)
+        GlassSurfaceContainer(spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                ipSection
+                HStack {
+                    Text("状态即时更新")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("添加屏幕…") {
+                        Log.info("添加屏幕：openWindow(moonrise.add) 调用")
+                        openWindow(id: "moonrise.add")
+                    }
+                    .prominentGlassButton()
                     .disabled(!model.sunshineReady)
+                }
+                let sorted = model.displays.sorted { $0.slotNumber < $1.slotNumber }
+                if sorted.isEmpty {
+                    emptyState
+                }
+                ForEach(sorted) { display in
+                    ScreenCard(
+                        display: display,
+                        summary: model.summary(for: display.id),
+                        error: model.errors[display.id],
+                        canDelete: sorted.count > 1,
+                        callbacks: model.callbacks,
+                        openWindow: openWindow)
+                        .disabled(!model.sunshineReady)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Retina 指引（公共信息）")
+                        .font(.callout.weight(.semibold))
+                    Text("Retina 清晰度取决于两项设置：")
+                    Text("① 系统设置 → 显示器：选中 Moon 屏，分辨率选择逻辑分辨率（“看起来像” = 像素尺寸的一半）")
+                    Text("② Moon 端 Moonlight：分辨率设为与该屏像素尺寸一致、全屏显示")
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .glassSurface(cornerRadius: 8)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Retina 指引（公共信息）")
-                    .font(.callout.weight(.semibold))
-                Text("Retina 清晰度取决于两项设置：")
-                Text("① 系统设置 → 显示器：选中 Moon 屏，分辨率选择逻辑分辨率（“看起来像” = 像素尺寸的一半）")
-                Text("② Moon 端 Moonlight：分辨率设为与该屏像素尺寸一致、全屏显示")
-            }
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -884,8 +938,7 @@ struct ScreensPageView: View {
                         .font(.system(.caption, design: .monospaced))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
-                        .overlay(Capsule().stroke(Color.primary.opacity(0.12)))
+                        .glassCapsule(fallbackFill: Color(nsColor: .controlBackgroundColor))
                 }
             }
         }
@@ -914,6 +967,8 @@ private struct ScreenCard: View {
     let display: DisplayConfig
     let summary: AppController.ScreenSummary?
     let error: String?
+    /// 最后一块屏不可删除（全停用即可）。
+    let canDelete: Bool
     let callbacks: ScreenCallbacks
     let openWindow: OpenWindowAction
 
@@ -931,7 +986,7 @@ private struct ScreenCard: View {
                         .foregroundColor(.accentColor)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                        .glassCapsule(tint: .accentColor, fallbackFill: Color.accentColor.opacity(0.12), fallbackStrokeOpacity: 0)
                 }
             }
             actionRow
@@ -943,7 +998,7 @@ private struct ScreenCard: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
+        .glassSurface(cornerRadius: 10)
         .opacity(display.enabled ? 1 : 0.62)
     }
 
@@ -953,17 +1008,23 @@ private struct ScreenCard: View {
             Text(display.name).fontWeight(.semibold)
             // String 显式转换：插值走本地化格式会给 5 位端口加千分位（D11 无千分位）
             // 端口徽章：客户端手动添加主机需要 IP:端口，突出显示
-            Text("端口 \(String(display.sunshinePort ?? 47989))")
+            Text(portBadgeText)
                 .font(.callout.weight(.semibold).monospacedDigit())
                 .foregroundColor(.accentColor)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                .glassCapsule(tint: .accentColor, fallbackFill: Color.accentColor.opacity(0.12), fallbackStrokeOpacity: 0)
             Spacer()
             Text(summary?.syncStatus ?? "")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
+    }
+
+    /// 端口徽章文本（未分配 = 端口耗尽等迁移残留，不可连接）。
+    private var portBadgeText: String {
+        guard let port = display.sunshinePort else { return "端口未分配" }
+        return "端口 \(String(port))"
     }
 
     /// 规格行：宽×高 · 刷新率 Hz · HiDPI（等效分辨率独立徽章突出显示）。
@@ -982,19 +1043,14 @@ private struct ScreenCard: View {
                 .font(.caption)
             Button("重启串流") { callbacks.restartSlot?(display.id) }
                 .disabled(!display.enabled)
-            Button("Web UI") { callbacks.openWebUI?((display.sunshinePort ?? 47989) + 1) }
-                .disabled(!display.enabled)
+            Button("Web UI") { callbacks.openWebUI?(display.sunshinePort! + 1) }
+                .disabled(!display.enabled || display.sunshinePort == nil)
             Button("配对…") { openWindow(id: "moonrise.pairing", value: display.id) }
-                .disabled(!display.enabled)
+                .disabled(!display.enabled || display.sunshinePort == nil)
             Button("修改…") { openWindow(id: "moonrise.edit", value: display.id) }
-            if display.sunshinePort == nil {
-                // 首屏绑定主 conf 不可删除：删除动作替换为重置（回默认名与规格，清账号与配对）
-                Button("重置（清账号与配对）") { callbacks.resetPrimary?(display) }
-                    .foregroundColor(.red)
-            } else {
-                Button("删除（销屏并清理）") { callbacks.deleteSlot?(display) }
-                    .foregroundColor(.red)
-            }
+            Button("删除（销屏并清理）") { callbacks.deleteSlot?(display) }
+                .foregroundColor(.red)
+                .disabled(!canDelete)
         }
         .font(.caption)
     }
@@ -1070,8 +1126,7 @@ struct DiagnosticsPageView: View {
                         Divider()
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+                .glassSurface(cornerRadius: 10)
                 HStack {
                     Spacer()
                     Button("重新检查") { reload() }
@@ -1101,9 +1156,7 @@ struct DiagnosticsPageView: View {
 
 struct PermissionPageView: View {
     @ObservedObject var model: SettingsModel
-    @State private var snapshot = PermissionStatusSnapshot(
-        captureGranted: false, inputGranted: false)
-    private let heartbeat = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private var snapshot: PermissionStatusSnapshot { model.permissionSnapshot }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1130,8 +1183,7 @@ struct PermissionPageView: View {
                     }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+            .glassSurface(cornerRadius: 10)
 
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(guidanceLines, id: \.self) { line in
@@ -1146,14 +1198,8 @@ struct PermissionPageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .modifier(ContentSizeReporter { size in model.reportContentSize(size, for: .permission) })
-        .onAppear { refresh() }
-        .onReceive(heartbeat) { _ in refresh() }
-    }
-
-    private func refresh() {
-        if let snapshot = model.permissionProvider?() {
-            self.snapshot = snapshot
-        }
+        .onAppear { model.startPermissionPolling() }
+        .onDisappear { model.stopPermissionPolling() }
     }
 
     private var guidanceLines: [String] {

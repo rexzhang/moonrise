@@ -83,13 +83,6 @@ enum DiagnosticsModel {
 
         // 按屏组（已启用屏；停用屏不产生检查行）
         let enabledScreens = context.screens.filter(\.enabled)
-        let mainConfPath = Paths.expandTilde("~/.config/sunshine/sunshine.conf")
-        let primaryLog: String = {
-            let child = Paths.stateDirectory.appendingPathComponent("sunshine-child.log").path
-            return FileManager.default.fileExists(atPath: child)
-                ? child
-                : Paths.expandTilde("~/.config/sunshine/sunshine.log")
-        }()
 
         for screen in enabledScreens {
             var rows: [CheckRow] = []
@@ -109,9 +102,17 @@ enum DiagnosticsModel {
                                      detail: "未创建", status: .err))
             }
 
-            // output_name 一致性（首屏主 conf；扩展屏实例 conf）
+            // 端口分配（nil = 无可用端口等迁移残留：实例不存在）
+            guard screen.port != nil else {
+                rows.append(CheckRow(symbol: "number", title: "实例端口",
+                                     detail: "未分配（该屏暂不能串流；通用页点「同步」重试分配）", status: .err))
+                sections.append(CheckSection(header: screen.name, slotID: screen.slotID, rows: rows))
+                continue
+            }
+
+            // output_name 一致性（实例 conf）
             let expected = screen.displayID.map { String($0) }
-            let confPath = screen.port == nil ? mainConfPath : InstanceConf.confURL(for: screen.slotID).path
+            let confPath = InstanceConf.confURL(for: screen.slotID).path
             if FileManager.default.fileExists(atPath: confPath) {
                 let text = (try? String(contentsOfFile: confPath, encoding: .utf8)) ?? ""
                 let configured = ConfFile.readValue(in: text, key: "output_name")
@@ -124,13 +125,12 @@ enum DiagnosticsModel {
                                          status: .warn))
                 }
             } else {
-                let hint = screen.port == nil ? "（主 conf 由 MoonRise 代建，通用页点「同步」即可）" : "（实例 conf 由 MoonRise 代建，通用页点「同步」即可）"
                 rows.append(CheckRow(symbol: "doc.text", title: "conf 不存在",
-                                     detail: confPath + hint, status: .warn))
+                                     detail: confPath + "（实例 conf 由 MoonRise 代建，通用页点「同步」即可）", status: .warn))
             }
 
-            // 编码器探测（首屏主实例日志；扩展屏实例日志）
-            let logPath = screen.port == nil ? primaryLog : InstanceConf.logURL(for: screen.slotID).path
+            // 编码器探测（实例日志）
+            let logPath = InstanceConf.logURL(for: screen.slotID).path
             rows.append(probeRow(title: "编码器探测", logPath: logPath))
 
             sections.append(CheckSection(header: screen.name, slotID: screen.slotID, rows: rows))

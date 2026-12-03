@@ -49,6 +49,48 @@ final class ConfFileTests: XCTestCase {
         XCTAssertNil(ConfFile.readValue(in: text, key: "missing"))
         XCTAssertNil(ConfFile.readValue(in: "# output_name = 3\n", key: "output_name"))
     }
+
+    // MARK: - removeValue（重置默认屏幕选择用）
+
+    /// 仅移除生效行：注释、相似键、其他键逐字节保留。
+    func testRemoveValueDeletesOnlyEffectiveLines() {
+        let original = "# output_name = 9\nport = 47989\noutput_name_x = 1\noutput_name = 3\nmin_log_level = info\n"
+        let (result, output) = ConfFile.removeValue(in: original, key: "output_name")
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(output, "# output_name = 9\nport = 47989\noutput_name_x = 1\nmin_log_level = info\n")
+    }
+
+    /// 重复键全删，剩余字节完全一致。
+    func testRemoveValueDuplicateKeysAllGone() {
+        let original = "a = 1\noutput_name = 3\n\noutput_name = 4\nb = 2\n"
+        let (result, output) = ConfFile.removeValue(in: original, key: "output_name")
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(output, "a = 1\n\nb = 2\n")
+    }
+
+    /// 末尾无换行、缩进行（缩进随行删除；保留行的换行字节原样保留）。
+    func testRemoveValueKeepsTrailingBytesAsIs() {
+        let original = "output_name = 1\nkeep = x\n  output_name = 2"
+        let (result, output) = ConfFile.removeValue(in: original, key: "output_name")
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(output, "keep = x\n")
+    }
+
+    /// CRLF 文件：保留其余行的 \r。
+    func testRemoveValuePreservesCRLFOnKeptLines() {
+        let original = "keep = a\r\noutput_name = 3\r\nkeep2 = b\r\n"
+        let (result, output) = ConfFile.removeValue(in: original, key: "output_name")
+        XCTAssertEqual(result, .changed)
+        XCTAssertEqual(output, "keep = a\r\nkeep2 = b\r\n")
+    }
+
+    /// 无生效键 → unchanged，文本原样返回。
+    func testRemoveValueUnchangedWhenKeyAbsent() {
+        let original = "port = 1\n# output_name = 9\n"
+        let (result, output) = ConfFile.removeValue(in: original, key: "output_name")
+        XCTAssertEqual(result, .unchanged)
+        XCTAssertEqual(output, original)
+    }
 }
 
 final class SyncValuesTests: XCTestCase {

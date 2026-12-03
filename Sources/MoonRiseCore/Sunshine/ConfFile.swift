@@ -59,6 +59,51 @@ public enum ConfFile {
         return (.changed, output)
     }
 
+    /// 删除 key 的全部生效行（重复键一并删除；保留注释行与其余行逐字节不变）。
+    /// 行首缩进随之删除。返回结果与新文本。
+    /// 删除 key 的全部生效行（重复键一并删除；保留注释行与其余行逐字节不变）。
+    /// 行首缩进随行删除。按 UTF-8 字节扫描 LF 切行——CRLF 中 CR LF 是同一 Swift
+    /// Character，按 Character 切行切不开 CRLF（也不保字节）；字节扫描对 LF / CRLF
+    /// / 无尾换行都逐字节保留。返回结果与新文本。
+    public static func removeValue(in text: String, key: String) -> (result: EditResult, text: String) {
+        var lines: [[UInt8]] = []
+        var current: [UInt8] = []
+        for byte in text.utf8 {
+            current.append(byte)
+            if byte == 0x0A {
+                lines.append(current)
+                current = []
+            }
+        }
+        if !current.isEmpty {
+            lines.append(current)   // 末尾无换行的尾行
+        }
+
+        var kept: [[UInt8]] = []
+        var removed = false
+        for line in lines {
+            let source = String(decoding: line, as: UTF8.self)
+            let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+            var matches = false
+            if !trimmed.hasPrefix("#") && !trimmed.isEmpty,
+               let eq = trimmed.firstIndex(of: "=") {
+                matches = trimmed[..<eq].trimmingCharacters(in: .whitespaces) == key
+            }
+            if matches {
+                removed = true
+            } else {
+                kept.append(line)
+            }
+        }
+        guard removed else { return (.unchanged, text) }
+        // 直接拼接：保留行自带换行，删行不留痕（尾行无换行的形态同样保真）
+        var output: [UInt8] = []
+        for line in kept {
+            output.append(contentsOf: line)
+        }
+        return (.changed, String(decoding: output, as: UTF8.self))
+    }
+
     /// 文件级联动：读文件 → 逐键更新 → 任一变化才写盘（先备份 .bak）。
     /// createsIfMissing=true 时缺失代建（实例 conf 与受管模式下的主 conf 均为 MoonRise 自有文件）。
     public static func syncValues(

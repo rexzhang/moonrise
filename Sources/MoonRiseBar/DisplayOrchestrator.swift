@@ -1,5 +1,5 @@
 // DisplayOrchestrator.swift — 多屏编排：配置 diff → 逐屏 realize/teardown → 逐实例 conf 同步与启动。
-// 屏与实例的启动/重启一律串行执行（spike S7：并发探测互卡）。
+// 屏与实例的启动/重启一律串行执行（spike S7：并发探测互卡）；逐槽失败记录状态后继续其他槽。
 
 import Foundation
 import CoreGraphics
@@ -8,7 +8,6 @@ import MoonRiseCore
 final class DisplayOrchestrator {
     private let controller: VirtualDisplayController
     private let registry: SunshineInstanceRegistry
-    private let primaryManager: SunshineManaging            // 首屏（主 conf）
     private let configProvider: () -> AppConfig             // 读当前配置（AppController 持有）
     private let liveDisplayIDs: () -> [CGDirectDisplayID]   // 活动显示器快照
 
@@ -22,13 +21,11 @@ final class DisplayOrchestrator {
     init(
         controller: VirtualDisplayController,
         registry: SunshineInstanceRegistry,
-        primaryManager: SunshineManaging,
         configProvider: @escaping () -> AppConfig,
         liveDisplayIDs: @escaping () -> [CGDirectDisplayID]
     ) {
         self.controller = controller
         self.registry = registry
-        self.primaryManager = primaryManager
         self.configProvider = configProvider
         self.liveDisplayIDs = liveDisplayIDs
     }
@@ -37,7 +34,8 @@ final class DisplayOrchestrator {
 
     /// diff 收敛：只动差异槽，保留屏的串流不中断。
     /// 丢失槽（displayID 不在活动列表）按 create 处理 → realize 先销毁旧槽再建，等价单槽重建。
-    func reconcile() throws {
+    /// 单槽失败记录状态后继续其他槽（一个端口冲突不打断全量收敛）。
+    func reconcile() {
         let config = configProvider()
         let live = Set(liveDisplayIDs())
         // 丢失槽视为未运行：从 realized 视图剔除，diff 自然给出重建
@@ -45,16 +43,35 @@ final class DisplayOrchestrator {
         let plan = DisplayReconcilePlan.plan(configured: config.displays, realized: effective)
 
         for slotID in plan.toRemove {
-            try remove(slotID: slotID)
+            runSlot(slotID: slotID, "销毁") { try remove(slotID: slotID) }
         }
         for display in plan.toCreate {
-            try create(display)
+            runSlot(display: display, "创建") { try create(display) }
         }
         for display in plan.toRebuild {
-            try rebuild(display)
+            runSlot(display: display, "重建") { try rebuild(display) }
         }
         for display in plan.toKeep {
-            try syncRuntime(display)
+            runSlot(display: display, "同步") { try syncRuntime(display) }
+        }
+    }
+
+    /// 单槽动作包装：异常 → 记录逐槽状态，不向上抛（收敛继续）。
+    private func runSlot(display: DisplayConfig, _ action: String, _ body: () throws -> Void) {
+        do {
+            try body()
+        } catch {
+            syncStatus[display.id] = "\(action)失败：\(error.localizedDescription)"
+            Log.error("[\(display.name)] \(action)失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func runSlot(slotID: UUID, _ action: String, _ body: () throws -> Void) {
+        do {
+            try body()
+        } catch {
+            syncStatus[slotID] = "\(action)失败：\(error.localizedDescription)"
+            Log.error("[slot \(slotID.uuidString.prefix(8))] \(action)失败：\(error.localizedDescription)")
         }
     }
 
@@ -69,7 +86,11 @@ final class DisplayOrchestrator {
     }
 
     /// 单屏应用改动（改分辨率/刷新率/HiDPI/改名后调用；display 为已写入配置的新值）。
+    /// 重建显示器前先停本槽实例：displayID 变化后旧实例若继续跑，会按旧 output_name 捕获。
     func rebuild(_ display: DisplayConfig) throws {
+        if let manager = registry.managerIfExists(for: display.id) {
+            try? manager.stop()
+        }
         let realizedDisplay = try controller.realize(slotID: display.id, spec: display.spec)
         realized[display.id] = realizedDisplay
         trackStreaming(display)
@@ -86,12 +107,9 @@ final class DisplayOrchestrator {
     }
 
     /// 停实例 + 销屏 + 遗忘（删除屏/停用屏共用；配置的增删由调用方负责）。
-    /// 首屏删除被 UI 禁止；首屏停用走 suspend 并由本方法停主实例。
     func remove(slotID: UUID) throws {
         streamMonitor.untrack(slotID: slotID)
-        if isPrimarySlot(slotID) {
-            try? primaryManager.stop()
-        } else if let manager = registry.managerIfExists(for: slotID) {
+        if let manager = registry.managerIfExists(for: slotID) {
             try? manager.stop()
             registry.forget(slotID: slotID)
         }
@@ -101,12 +119,9 @@ final class DisplayOrchestrator {
     }
 
     /// 停用：停实例 + 销屏，配置槽位保留（看门狗/回调不复活停用屏）。
-    /// 首屏停用时主实例一并停止（D10：防 output_name 悬空回退捕获 host 屏）。
     func suspend(slotID: UUID) throws {
         streamMonitor.untrack(slotID: slotID)
-        if isPrimarySlot(slotID) {
-            try? primaryManager.stop()
-        } else if let manager = registry.managerIfExists(for: slotID) {
+        if let manager = registry.managerIfExists(for: slotID) {
             try? manager.stop()
         }
         realized[slotID] = nil
@@ -114,11 +129,7 @@ final class DisplayOrchestrator {
         try controller.teardown(slotID: slotID)
     }
 
-    private func isPrimarySlot(_ slotID: UUID) -> Bool {
-        configProvider().displays.first(where: { $0.id == slotID })?.sunshinePort == nil
-    }
-
-    /// 退出：全部销屏 + 停监控（实例停止由 AppController 编排：primary + registry 逐个 stop）。
+    /// 退出：全部销屏 + 停监控（实例停止由 AppController 编排：registry 逐个 stop）。
     func shutdown() {
         streamMonitor.stop()
         for slotID in realized.keys {
@@ -130,18 +141,12 @@ final class DisplayOrchestrator {
 
     // MARK: - 实例联动
 
-    /// 逐屏 Sunshine 联动：首屏走主 conf（现状语义），扩展屏走实例 conf（值变才重启该实例）。
+    /// 逐屏 Sunshine 联动：实例 conf 同步（值变才重启该实例）；端口未分配槽不启实例。
     private func syncRuntime(_ display: DisplayConfig) throws {
         let config = configProvider()
         guard let displayID = realized[display.id]?.displayID else { return }
-        if display.sunshinePort == nil {
-            let outcome = SunshineSync.sync(
-                outputName: displayID,
-                displayName: display.name,
-                config: config,
-                manager: primaryManager)
-            syncStatus[display.id] = Self.syncText(outcome)
-            trackStreaming(display)
+        guard display.sunshinePort != nil else {
+            syncStatus[display.id] = "无可用端口"
             return
         }
 
@@ -163,24 +168,8 @@ final class DisplayOrchestrator {
         trackStreaming(display)
     }
 
-    /// 首屏日志走 sunshine-child.log（主 conf 无 log_path 分流），扩展屏走实例日志。
     private func trackStreaming(_ display: DisplayConfig) {
-        let url = display.sunshinePort == nil
-            ? Paths.stateDirectory.appendingPathComponent("sunshine-child.log")
-            : InstanceConf.logURL(for: display.id)
-        streamMonitor.track(slotID: display.id, logURL: url)
-    }
-
-    private static func syncText(_ outcome: SunshineSync.Outcome) -> String {
-        switch outcome {
-        case .synced, .started, .unchanged:
-            return "已同步"
-        case .notInstalled:
-            return "未安装"
-        case .missingConfig:
-            return "待初始化"
-        case .failed(let reason):
-            return "失败：\(reason)"
-        }
+        guard display.sunshinePort != nil else { return }
+        streamMonitor.track(slotID: display.id, logURL: InstanceConf.logURL(for: display.id))
     }
 }

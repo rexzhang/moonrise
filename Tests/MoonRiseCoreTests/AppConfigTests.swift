@@ -3,11 +3,7 @@ import XCTest
 
 final class AppConfigTests: XCTestCase {
     func testLegacySingleDisplayMigratesToArray() throws {
-        let json = """
-        {
-          "display": { "name": "Moon", "width": 2560, "height": 1600, "refreshRate": 60, "keepHostScaling": true }
-        }
-        """
+        let json = #"{"display": { "name": "Moon", "width": 2560, "height": 1600, "refreshRate": 60, "keepHostScaling": true }}"#
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
         XCTAssertEqual(config.displays.count, 1)
         let display = try XCTUnwrap(config.displays.first)
@@ -58,12 +54,17 @@ final class AppConfigTests: XCTestCase {
         XCTAssertFalse(decoded.displays[1].enabled)
     }
 
-    func testPrimaryDisplayPrefersEnabled() {
-        var config = AppConfig()
-        config.displays = [
-            DisplayConfig(slotNumber: 1, name: "Moon 1", width: 2560, height: 1600, refreshRate: 60, enabled: false),
-            DisplayConfig(slotNumber: 2, name: "Moon 2", width: 1920, height: 1080, refreshRate: 60),
-        ]
-        XCTAssertEqual(config.primaryDisplay?.name, "Moon 2")
+    /// 旧 sunshine 键的 autoConfigure / configPath（旧默认实例绑定专用键）解码被忽略、不再写出。
+    func testLegacySunshineBindingKeysIgnored() throws {
+        let json = #"{"displays": [{ "slotNumber": 1, "name": "Moon 1", "width": 2560, "height": 1600, "refreshRate": 60, "sunshinePort": 48089 }], "sunshine": { "autoConfigure": false, "configPath": "~/.config/sunshine/sunshine.conf", "selectedVersion": "v2026.1112.40957", "disableAudioStreaming": false }}"#
+        let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(config.sunshine.selectedVersion, "v2026.1112.40957")
+        XCTAssertFalse(config.sunshine.disableAudioStreaming)
+        let data = try JSONEncoder().encode(config)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let sunshine = try XCTUnwrap(object["sunshine"] as? [String: Any])
+        XCTAssertNil(sunshine["autoConfigure"])
+        XCTAssertNil(sunshine["configPath"])
+        XCTAssertEqual(sunshine["selectedVersion"] as? String, "v2026.1112.40957")
     }
 }

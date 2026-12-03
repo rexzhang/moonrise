@@ -62,7 +62,7 @@ IDENT=$(security find-identity -v -p codesigning 2>/dev/null \
   | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)
 if [ -n "$IDENT" ]; then
   codesign --force --sign "$IDENT" --identifier com.rexzhang.moonrise "$APP"
-  echo "✅ 已用签名身份：$IDENT（TCC 授权跨重建稳定）"
+  echo "✅ 已用签名身份：${IDENT}（TCC 授权跨重建稳定）"
 else
   codesign --force --sign - --identifier com.rexzhang.moonrise "$APP"
   echo "⚠️ 未找到 MoonRiseDev 证书：先运行 scripts/make-cert.sh 生成，"

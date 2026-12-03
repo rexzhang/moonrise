@@ -4,7 +4,7 @@
 
 ```bash
 swift build                   # 构建
-swift test                    # 单测（78 项：身份向量、conf 编辑、规格校验、边界判定、配置迁移、收敛计划、预设、实例键集/端口/副本、家族判定、串流标记状态机、主 conf 键集、ConfigStore 存取与迁移、版本比较与最低支持判定）
+swift test                    # 单测（93 项：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）
 bash scripts/install-app.sh   # 签名并安装为 /Applications/MoonRise.app
 bash scripts/make-cert.sh --trust   # 一次性：生成自签代码签名证书（弹框点"始终信任"）
 ```
@@ -29,7 +29,7 @@ bash scripts/install-app.sh
 - Sources/VirtualDisplayObjC：CGVirtualDisplay 私有 API 薄封装（CGVirtualDisplayPrivate.m 手动引用计数 -fno-objc-arc；运行时类/selector 全量校验，缺失时点名报错，不崩溃）
 - Sources/MoonRiseCore：核心库
   - VirtualDisplay/：规格与校验（DisplaySpec）、预设库（DisplayPresets）、多槽控制器（Controller）、收敛计划（DisplayReconcilePlan）、活动显示器列表（DisplayList）、捕获权限检测（CapturePermission）
-  - Sunshine/：ConfFile（行级编辑）、InstanceConf（实例 conf 键集与端口族）、SunshineSync（主 conf 同步）、ChildProcessSunshineManager（子进程托管）、SunshineProcessDiscovery（进程归属判定）、SunshineInstanceRegistry（实例登记）、ManagedSunshineStore（受管下载与验签）、InstanceWebAPI（实例 Web UI API 通道）、StreamStateMonitor（日志尾随判定串流状态）
+  - Sunshine/：ConfFile（行级编辑与按键移除）、InstanceConf（实例文件布局、conf 键集与端口族分配）、SunshineSync（逐槽实例 conf 同步）、ChildProcessSunshineManager（子进程托管：独立 HOME/端口预检/退避重启）、SunshineInstanceRegistry（实例登记）、ManagedSunshineStore（受管下载与验签）、InstanceWebAPI（实例 Web UI API 通道：loopback + 证书 pin）、DefaultSunshineReset（重置用户默认 Sunshine 屏幕选择）、StreamStateMonitor（日志尾随判定串流状态）
   - Config/：AppConfig（配置模型与迁移）+ ConfigStore（@Observable，UserDefaults 单键存储）
   - State/：StateFile（运行态落盘，只写不读）
   - Display/：HostDisplayModeKeeper（host 缩放基线保持）
@@ -51,20 +51,20 @@ flowchart LR
         app["MoonRise.app<br/>（菜单栏：状态 + 每屏开关；设置窗口：通用/屏幕管理/Sunshine/权限/诊断）"]
         s1["虚拟屏 Moon 1<br/>2560×1600 HiDPI@60"]
         s2["虚拟屏 Moon N<br/>（逐屏规格）"]
-        main["Sunshine 主实例<br/>（首屏，受管源）"]
-        inst["Sunshine 实例 ×N<br/>（独立 conf/二进制副本/凭据/端口）"]
+        inst["受管 Sunshine 实例 ×N<br/>（独立 conf/二进制副本/凭据/端口/HOME）"]
+        user["用户默认 Sunshine<br/>（独立运行，端口族 47989）"]
         app -->|"CGVirtualDisplay 按槽位建屏/销毁"| s1
         app --> s2
-        app -->|"主 conf：output_name / stream_audio / sunshine_name"| main
-        app -->|"实例 conf：+ port / log_path / 凭据"| inst
-        s1 -->|"捕获 → VideoToolbox 硬件编码"| main
-        s2 -->|"捕获 → 独立实例编码"| inst
+        app -->|"实例 conf：output_name / port / 凭据 / file_apps"| inst
+        s1 -->|"捕获 → 独立实例编码"| inst
+        s2 --> inst
+        app -.->|"不托管：不启动/不清杀/不读写<br/>（确认后仅可重置 Sunshine 的默认屏幕）"| user
     end
-    main -->|"H.264 · 端口族 47989"| c1["Moonlight 客户端 A"]
-    inst -->|"H.264 · 端口族 48089 步进 100"| c2["Moonlight 客户端 B…"]
+    inst -->|"H.264 · 端口族 48089 起步进 100"| c1["Moonlight 客户端 A…"]
+    user -.->|"用户自管"| c2["Moonlight 客户端（可选）"]
 ```
 
-- 首屏（Moon 1）绑定用户主 sunshine.conf（默认端口 47989），行为与单屏一致，不可删除；第 2..N 屏各绑定 MoonRise 自有 Sunshine 实例（~/.config/moonrise/sunshine-instances/<uuid>/：conf + bin/ 整 bundle 可执行副本 + credentials/ 独立 CA + 日志）。
+- 每块屏（含 Moon 1）都绑定 MoonRise 自有受管实例（~/.config/moonrise/sunshine-instances/<uuid>/：conf + bin/ 整 bundle 可执行副本 + credentials/ 独立 CA + home/ 子进程 HOME + 日志）；配置里的无端口槽只在 ConfigStore 串行入口补分配（48089 起步进 100，整端口族 bind 探测），分配后冻结。用户默认 Sunshine（~/.config/sunshine/）不参与 MoonRise 任何流程；设置页提供经确认的「重置 Sunshine 的默认屏幕」（仅删默认 conf 的 output_name）。
 - 二进制副本独立路径是 macOS 27 的硬要求：同一路径的并发捕获被系统串行化（第二进程永久挂起，spike S7 实测）。
 - 副本形态（spike S8）：受管源与实例副本均为官方 .app 整 bundle 拷贝（bin/<源 bundle 名>/）——官方二进制带启动约束，裸拷贝在 bundle 外 exec 即被 SIGKILL。新鲜度以可执行文件 SHA-256 对锚，源升级后刷新。
 - 变更经 diff 收敛（DisplayReconcilePlan）：只重建改动屏，保留屏的串流不中断；实例启动/重启串行执行。
@@ -76,17 +76,17 @@ flowchart LR
 - HiDPI 实现原理：声明主模式（W×H）+ 逻辑模式（W/2×H/2），macOS HiDPI 倍化合成生成全倍 Retina 模式；HiDPI 关闭时只有主模式。
 - 身份稳定：vendor/product/serial 由（名称+像素尺寸）FNV-1a 推导（vendor 0x6D6F "mo"、product 0x6F6E "on"，连读 moon），跨重启不变；多屏身份唯一性靠显示名唯一保证。
 - 逐屏开关：enabled 持久化，停用 = 停实例+销屏、槽位冻结属性保留；收敛只对已启用屏 diff，停用屏不被守护复活。
-- 实例对外名称：实例 conf 的 sunshine_name = 屏幕显示名（主 conf 同样写首屏名），客户端连接后主机名即屏名。
-- 音频不处理：全局「禁用音频串流」写主 conf 与全部实例 conf；host 本地照常出声。
-- Sunshine 来源与托管：来源唯一 = 受管目录（~/.config/moonrise/sunshine/Sunshine.app，ManagedSunshineStore 手动获取——官方 GitHub release、本机架构资产、验签 LizardByte TeamID F8XQ7XCN2R、原子换装；支持的最低版本 v2026.1112，其 ScreenCaptureKit 捕获修复了 macOS 27 的 AVFoundation 错绑与停滞，spike S8）。未获取 = 锁定态：不建屏/不启实例/不同步 conf，菜单与屏幕管理页引导设置窗口 Sunshine 页。全部实例均为子进程独占托管（退出连带停止，异常退避重启，孤儿接管）；托盘抑制走 conf 键 system_tray = disabled（上游原生，全实例生效）。
+- 实例对外名称：实例 conf 的 sunshine_name = 屏幕显示名，客户端连接后主机名即屏名。
+- 音频不处理：全局「禁用音频串流」写全部实例 conf；host 本地照常出声。
+- Sunshine 来源与托管：来源唯一 = 受管目录（~/.config/moonrise/sunshine/Sunshine.app，ManagedSunshineStore 手动获取——官方 GitHub release、本机架构资产、验签 LizardByte TeamID F8XQ7XCN2R、原子换装；支持的最低版本 v2026.1112，其 ScreenCaptureKit 捕获修复了 macOS 27 的 AVFoundation 错绑与停滞，spike S8）。未获取 = 锁定态：不建屏/不启实例/不同步 conf，菜单与屏幕管理页引导设置窗口 Sunshine 页。全部实例均为子进程独占托管（退出连带停止，异常退避重启；子进程设逐槽 HOME 隔离 Sunshine 隐式写入）；托盘抑制走 conf 键 system_tray = disabled（上游原生，全实例生效）。
 - 设置存储：ConfigStore（@Observable，UserDefaults 单键 "appConfig" JSON blob）为全部设置的单一来源；所有修改经 store.mutate 收口（改 → 持久化 → 通知）；旧 config.json 首启自动导入并归档 .imported。state.json 是运行态事实不是设置，不经 ConfigStore。
-- 外部实例清杀按进程归属判定（ppid + 托管家族集合），绝不按二进制路径——扩展屏副本与源同内容属正常形态。
+- 绝不触碰外部进程：MoonRise 只 stop 自己 spawn 的子进程；用户独立 Sunshine（哪怕 fork 出子进程）不被扫描、清杀或接管。端口族被占时报错留槽，释放后点「重启串流」重试。
 - 串流状态：逐实例日志尾随（log_path 分流）识别会话开始/结束，菜单栏每屏一行显示开关图标与状态词（串流中 / 空闲 / 未启用 / 离线）；看门狗 30s 对账兜底。
-- 客户端发现：Moonlight 按 IP 去重，自动发现只认首实例——扩展屏以手动添加 IP:端口 为主路径（本机 IP 集中显示在设置屏幕管理页顶部）；逐实例 PIN 配对（共享 CA 不免配对，spike S2 实测）。
+- 客户端发现：Moonlight 按 IP 去重，自动发现只认其一——全部屏以手动添加 IP:端口 为主路径（本机 IP 集中显示在设置屏幕管理页顶部，端口见屏幕卡片徽章）；逐实例 PIN 配对（共享 CA 不免配对，spike S2 实测）。
 
 ### 配对与凭据持久化
 
-每个 Sunshine 实例（含首屏）独立配对、独立凭据。端口族以实例冻结端口 base 为基准（首屏 base=47989，扩展屏 48089 起步进 100 取首个空闲）：
+每个 Sunshine 实例独立配对、独立凭据。端口族以实例冻结端口 base 为基准（48089 起步进 100 取首个整族空闲；默认族 47989 留给用户独立 Sunshine）：
 
 - base：nvhttp 明文 HTTP——Moonlight 配对舞步（/pair）走这里
 - base−5：nvhttp HTTPS——配对后的所有客户端请求在此做 TLS 客户端证书校验
@@ -119,9 +119,10 @@ sequenceDiagram
 - POST /api/pin 是阻塞语义：返回的 status 即最终配对结果；配对成功与失败都会移除会话——"会话消失"不能作为成功判据，权威判定 = 响应 status 或 GET /api/clients/list。
 - GET /api/pin 只列 phase=NONE 的会话；会话 5 分钟过期；/unpair 端点已从 nvhttp 移除（客户端发 /unpair 落 404，无副作用）。
 - 同一证书在 named_devices 存多条时，Sunshine 判歧义直接拒绝（出示正确证书也过不了）——配对状态正常落盘后不会积累。
-- 实例 conf 的 file_state（配对状态）与 credentials_file（Web UI 凭据存储）都指向实例 credentials/state.json；缺 file_state 会落到全局默认路径（~/.config/sunshine/sunshine_state.json），与主实例互相污染。credentials_file 缺省取 file_state 值。
+- 实例 conf 的 file_state（配对状态）与 credentials_file（Web UI 凭据存储）都指向实例 credentials/state.json；缺 file_state 会落到全局默认路径（~/.config/sunshine/sunshine_state.json），跨实例互相污染，也会写进用户独立 Sunshine 的状态文件。credentials_file 缺省取 file_state 值。
 - state.json 双用途：顶层 username/salt/password 是 Web UI 凭据哈希（confighttp 启动读取），root 是配对状态（nvhttp 写回时保留顶层字段）。清掉顶层字段 = Web 凭据归零、全部 /api 请求 302 回 /welcome。
-- Web 凭据预置：实例创建后凭据为空，MoonRise 调 POST /api/password 写入随机凭据并存 credentials/webui.json（0600）；配对窗口开窗时从磁盘加载，重置凭据后需重开窗口。首屏凭据归用户，MoonRise 不接管（配对走 Web UI 引导）。
+- Web 凭据预置：实例创建后凭据为空，MoonRise 调 POST /api/password 写入随机凭据并存 credentials/webui.json（0600）；配对窗口开窗时从磁盘加载，重置凭据后需重开窗口。
+- 通道安全：MoonRise 的实例 Web API 只连 loopback 的 https://localhost:<base+1>，以槽内受管证书 pin 服务端叶证书——端口被其他进程占用时凭据不发、写操作不执行；不跟随重定向。
 - 客户端证书不一致：客户端在配对舞步里上交的证书必须与它后续 TLS 握手出示的证书一致，否则服务端拒绝（"Client certificate identity is not enabled"）。旧版 moonlight-iOS 存在两者不一致的缺陷——重装客户端可解（钥匙串身份随重装重新生成）。
 
 ### 权限机制（macOS 27 实测）
