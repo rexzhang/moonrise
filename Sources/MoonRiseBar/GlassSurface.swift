@@ -6,6 +6,14 @@
 
 import SwiftUI
 
+extension Color {
+    /// 品牌强调色：月光银蓝（冷调月光感，色相 0.64），单色双模——
+    /// 浅色底对比 3.8:1、深色底对比 4.4:1（两档通用，不随外观切换）。
+    /// 经 `.tint(Color.moonriseAccent)` 挂在场景根，全部 `.tint` 令牌随之流动。
+    static let moonriseAccent = Color(
+        red: 0x76 / 255.0, green: 0x80 / 255.0, blue: 0xB2 / 255.0, opacity: 1)
+}
+
 extension View {
     /// 玻璃分组表面（圆角矩形）。macOS 26 以下回退：控制底色 + 细描边。
     @ViewBuilder

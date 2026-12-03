@@ -213,7 +213,7 @@ struct PairingView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("主机地址（Moonlight 手动添加用）")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                 ForEach(lanAddresses, id: \.self) { ip in
                     HStack(spacing: 8) {
                         let address = ip + ":" + String(port)
@@ -229,7 +229,7 @@ struct PairingView: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassSurface(cornerRadius: 8)
+            .glassSurface(cornerRadius: 10)
         }
     }
 

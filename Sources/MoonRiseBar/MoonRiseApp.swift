@@ -36,20 +36,24 @@ struct MoonRiseApp: App {
 
         Settings {
             SettingsRootView(model: SettingsCoordinator.shared.model)
+                .tint(Color.moonriseAccent)
         }
 
         WindowGroup("修改屏幕", id: "moonrise.edit", for: UUID.self) { $slotID in
             EditWindowRootView(slotID: $slotID)
+                .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
 
         WindowGroup("配对", id: "moonrise.pairing", for: UUID.self) { $slotID in
             PairingWindowRootView(slotID: $slotID)
+                .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
 
         Window("添加屏幕", id: "moonrise.add") {
             AddWindowRootView()
+                .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
     }
@@ -135,7 +139,7 @@ struct EditWindowRootView: View {
         } else {
             VStack(spacing: 10) {
                 Text("该屏幕不存在或已被删除")
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                 Button("关闭") { dismiss() }
             }
             .padding(20)
@@ -168,7 +172,7 @@ struct PairingWindowRootView: View {
             } else {
                 VStack(spacing: 10) {
                     Text("该屏尚未分配实例端口（暂不可配对）")
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                     Button("关闭") { dismiss() }
                 }
                 .padding(20)
@@ -177,7 +181,7 @@ struct PairingWindowRootView: View {
         } else {
             VStack(spacing: 10) {
                 Text("该屏幕不存在或已被删除")
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                 Button("关闭") { dismiss() }
             }
             .padding(20)

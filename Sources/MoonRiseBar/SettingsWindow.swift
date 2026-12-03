@@ -356,7 +356,7 @@ final class SettingsCoordinator {
         guard let settingsWindow else { return }
         let visible = primaryVisibleFrame()
         // 80 = 标题栏 + 工具栏 tab 条（macOS 27 工具栏 tab 实测）
-        let targetHeight = min(max(model.pageContentHeight, 300) + 80, max(320, visible.height - 40))
+        let targetHeight = min(max(model.pageContentHeight, 120) + 80, max(320, visible.height - 40))
         let targetWidth: CGFloat = 780
         let frame = settingsWindow.frame
         guard abs(targetHeight - frame.height) > 1 || abs(targetWidth - frame.width) > 1 else { return }
@@ -456,50 +456,52 @@ struct SettingsRootView: View {
             .frame(width: 780, height: framedHeight)
     }
 
-    /// 页高钳制：下限 300 防塌缩，上限 = 主屏可视高 - 标题栏与 tab 条余量。
+    /// 页高钳制：下限 120 只防首次测量前的塌缩；常规高度跟随各页实测内容，
+    /// 保证所有页面上下空白一致（= 各页统一的 16pt 边距）。
     private var framedHeight: CGFloat {
         let maxVisible = primaryVisibleFrame().height - 110
-        return min(max(model.pageContentHeight, 300), max(300, maxVisible))
+        return min(max(model.pageContentHeight, 120), max(120, maxVisible))
     }
 
     @ViewBuilder
     private var tabs: some View {
         if #available(macOS 15.0, *) {
             TabView(selection: $model.page) {
-                Tab("通用", systemImage: "gearshape", value: .general) {
-                    GeneralPageView(model: model)
-                }
-                Tab("屏幕管理", systemImage: "rectangle.on.rectangle", value: .screens) {
-                    ScreensPageView(model: model)
-                }
-                Tab("Sunshine", systemImage: "arrow.down.circle", value: .sunshine) {
-                    SunshinePageView(model: model)
-                }
-                Tab("权限", systemImage: "lock.shield", value: .permission) {
-                    PermissionPageView(model: model)
-                }
-                Tab("诊断", systemImage: "stethoscope", value: .diagnostics) {
-                    DiagnosticsPageView(model: model)
-                }
+                Tab("通用", systemImage: "gearshape", value: .general) { pageContent(.general) }
+                Tab("屏幕管理", systemImage: "rectangle.on.rectangle", value: .screens) { pageContent(.screens) }
+                Tab("Sunshine", systemImage: "arrow.down.circle", value: .sunshine) { pageContent(.sunshine) }
+                Tab("权限", systemImage: "lock.shield", value: .permission) { pageContent(.permission) }
+                Tab("诊断", systemImage: "stethoscope", value: .diagnostics) { pageContent(.diagnostics) }
             }
         } else {
             TabView(selection: $model.page) {
-                GeneralPageView(model: model)
+                pageContent(.general)
                     .tabItem { Label("通用", systemImage: "gearshape") }
                     .tag(SettingsPage.general)
-                ScreensPageView(model: model)
+                pageContent(.screens)
                     .tabItem { Label("屏幕管理", systemImage: "rectangle.on.rectangle") }
                     .tag(SettingsPage.screens)
-                SunshinePageView(model: model)
+                pageContent(.sunshine)
                     .tabItem { Label("Sunshine", systemImage: "arrow.down.circle") }
                     .tag(SettingsPage.sunshine)
-                PermissionPageView(model: model)
+                pageContent(.permission)
                     .tabItem { Label("权限", systemImage: "lock.shield") }
                     .tag(SettingsPage.permission)
-                DiagnosticsPageView(model: model)
+                pageContent(.diagnostics)
                     .tabItem { Label("诊断", systemImage: "stethoscope") }
                     .tag(SettingsPage.diagnostics)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func pageContent(_ page: SettingsPage) -> some View {
+        switch page {
+        case .general: GeneralPageView(model: model)
+        case .screens: ScreensPageView(model: model)
+        case .sunshine: SunshinePageView(model: model)
+        case .permission: PermissionPageView(model: model)
+        case .diagnostics: DiagnosticsPageView(model: model)
         }
     }
 }
@@ -516,12 +518,12 @@ struct RichRow<Trailing: View>: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: 15))
-                .foregroundColor(.accentColor)
+                .font(.title3)
+                .foregroundStyle(.tint)
                 .frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .medium))
-                Text(detail).font(.caption).foregroundColor(.secondary)
+                Text(title).font(.body.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
             }
@@ -541,8 +543,8 @@ struct SettingsGroupBox<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.subheadline).fontWeight(.semibold)
-                .foregroundColor(.secondary)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             VStack(spacing: 0) { content }
                 .glassSurface(cornerRadius: 10)
         }
@@ -555,23 +557,27 @@ struct GeneralPageView: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
+        GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 16) {
             SettingsGroupBox(title: "显示器") {
                 RichRow(symbol: "display", title: "保持显示器缩放",
                         detail: "拓扑变化后恢复 host 缩放，防低分辨率闪烁") {
                     Toggle("", isOn: keepBinding).labelsHidden().toggleStyle(.switch)
+                        .accessibilityLabel("保持显示器缩放")
                 }
             }
             SettingsGroupBox(title: "串流") {
                 RichRow(symbol: "speaker.slash", title: "禁用音频串流",
                         detail: "同步写入全部实例 conf（值变才重启该实例）") {
                     Toggle("", isOn: audioBinding).labelsHidden().toggleStyle(.switch)
+                        .accessibilityLabel("禁用音频串流")
                 }
             }
             SettingsGroupBox(title: "系统") {
                 RichRow(symbol: "power", title: "开机自启",
                         detail: "登录时自动启动 MoonRise（菜单栏无此项）") {
                     Toggle("", isOn: loginBinding).labelsHidden().toggleStyle(.switch)
+                        .accessibilityLabel("开机自启")
                 }
                 Divider()
                 RichRow(symbol: "arrow.triangle.2.circlepath", title: "重启全部实例",
@@ -584,6 +590,7 @@ struct GeneralPageView: View {
                     Button("同步") { model.callbacks.resyncAll?() }
                 }
             }
+        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -640,6 +647,7 @@ struct SunshinePageView: View {
     @State private var showResetDefaultScreenAlert = false
 
     var body: some View {
+        GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 16) {
             statusSection
             versionSection
@@ -651,13 +659,14 @@ struct SunshinePageView: View {
             if let message = model.sunshineMessage {
                 Text(message)
                     .font(.callout)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
             if let latest = model.latestKnown, !latest.isSupported {
                 Label("最新发布 \(latest.tag) 低于支持的最低版本 \(ManagedSunshineStore.minimumSupportedVersion)", systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundColor(.orange)
             }
+        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -697,7 +706,7 @@ struct SunshinePageView: View {
                     Text("v\(model.sunshineInstalledVersion ?? "?")")
                         .font(.callout).monospacedDigit()
                 } else {
-                    Text("未安装").font(.callout).foregroundColor(.secondary)
+                    Text("未安装").font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
@@ -764,7 +773,7 @@ struct SunshinePageView: View {
                 if model.acquirePhase == .downloading, model.acquireTotal > 0 {
                     ProgressView(value: Double(model.acquireDone), total: Double(model.acquireTotal))
                     Text("\(model.acquireDone / 1_048_576) / \(model.acquireTotal / 1_048_576) MB")
-                        .font(.caption).foregroundColor(.secondary).monospacedDigit()
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 } else {
                     ProgressView()
                         .controlSize(.small)
@@ -785,7 +794,7 @@ struct SunshinePageView: View {
                     ForEach(model.summaries.sorted { $0.slotNumber < $1.slotNumber }) { summary in
                         Text(summary.name)
                             .font(.callout).fontWeight(.semibold)
-                            .foregroundColor(.accentColor)
+                            .foregroundStyle(.tint)
                             .padding(.top, 6)
                         infoRow("conf", InstanceConf.confURL(for: summary.slotID).path)
                         infoRow("日志", InstanceConf.logURL(for: summary.slotID).path)
@@ -808,10 +817,10 @@ struct SunshinePageView: View {
         HStack(spacing: 8) {
             Text(label)
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
                 .frame(width: 96, alignment: .leading)
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.footnote.monospaced())
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
@@ -883,7 +892,7 @@ struct ScreensPageView: View {
                 HStack {
                     Text("状态即时更新")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Button("添加屏幕…") {
                         Log.info("添加屏幕：openWindow(moonrise.add) 调用")
@@ -914,10 +923,10 @@ struct ScreensPageView: View {
                     Text("② Moon 端 Moonlight：分辨率设为与该屏像素尺寸一致、全屏显示")
                 }
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .glassSurface(cornerRadius: 8)
+                .glassSurface(cornerRadius: 10)
             }
         }
         .padding(16)
@@ -931,7 +940,7 @@ struct ScreensPageView: View {
         HStack(spacing: 10) {
             Text("本机 IP 地址 · 多屏共用")
                 .font(.subheadline).fontWeight(.semibold)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 ForEach(model.lanAddresses, id: \.self) { ip in
                     Text(ip)
@@ -948,12 +957,12 @@ struct ScreensPageView: View {
         VStack(spacing: 8) {
             Image(systemName: "rectangle.on.rectangle")
                 .font(.system(size: 30))
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
             Text("还没有扩展屏幕")
                 .font(.headline)
             Text("点上方「添加屏幕…」创建第一块屏：可选 MacBook / iPad 等预设，或自定义规格。创建后在 Moonlight 手动添加对应的 IP:端口 即可连接。")
                 .font(.callout)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
         }
@@ -972,21 +981,24 @@ private struct ScreenCard: View {
     let callbacks: ScreenCallbacks
     let openWindow: OpenWindowAction
 
+    /// 删除确认对话的挂载标记（item-based：presenting 传回该屏）。
+    @State private var slotToDelete: DisplayConfig?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             header
             HStack(spacing: 8) {
                 Text(specText)
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                 if display.hiDPI {
                     // 等效分辨率徽章：Moon 端 Retina 显示模式的关键值，突出显示
                     Text("等效 \(display.width / 2)×\(display.height / 2)")
                         .font(.callout.weight(.semibold).monospacedDigit())
-                        .foregroundColor(.accentColor)
+                        .foregroundStyle(.tint)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .glassCapsule(tint: .accentColor, fallbackFill: Color.accentColor.opacity(0.12), fallbackStrokeOpacity: 0)
+                        .background(Capsule().fill(.tint.opacity(0.12)))
                 }
             }
             actionRow
@@ -1000,6 +1012,19 @@ private struct ScreenCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassSurface(cornerRadius: 10)
         .opacity(display.enabled ? 1 : 0.62)
+        .confirmationDialog(
+            "删除「\(display.name)」？",
+            isPresented: Binding(
+                get: { slotToDelete != nil },
+                set: { if !$0 { slotToDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: slotToDelete
+        ) { slot in
+            Button("删除（销屏并清理）", role: .destructive) { callbacks.deleteSlot?(slot) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("将销毁该虚拟屏并删除实例数据（编号留洞不重排）；Moonlight 端旧主机条目会失效。")
+        }
     }
 
     private var header: some View {
@@ -1010,14 +1035,14 @@ private struct ScreenCard: View {
             // 端口徽章：客户端手动添加主机需要 IP:端口，突出显示
             Text(portBadgeText)
                 .font(.callout.weight(.semibold).monospacedDigit())
-                .foregroundColor(.accentColor)
+                .foregroundStyle(.tint)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .glassCapsule(tint: .accentColor, fallbackFill: Color.accentColor.opacity(0.12), fallbackStrokeOpacity: 0)
+                .background(Capsule().fill(.tint.opacity(0.12)))
             Spacer()
             Text(summary?.syncStatus ?? "")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -1041,14 +1066,21 @@ private struct ScreenCard: View {
             Toggle("启用", isOn: enabledBinding)
                 .toggleStyle(.switch)
                 .font(.caption)
-            Button("重启串流") { callbacks.restartSlot?(display.id) }
-                .disabled(!display.enabled)
-            Button("Web UI") { callbacks.openWebUI?(display.sunshinePort! + 1) }
-                .disabled(!display.enabled || display.sunshinePort == nil)
+                .accessibilityLabel("启用 \(display.name)")
             Button("配对…") { openWindow(id: "moonrise.pairing", value: display.id) }
                 .disabled(!display.enabled || display.sunshinePort == nil)
             Button("修改…") { openWindow(id: "moonrise.edit", value: display.id) }
-            Button("删除（销屏并清理）") { callbacks.deleteSlot?(display) }
+            Menu {
+                Button("重启串流") { callbacks.restartSlot?(display.id) }
+                Button("Web UI") { callbacks.openWebUI?(display.sunshinePort! + 1) }
+                    .disabled(display.sunshinePort == nil)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .help("更多操作")
+            .disabled(!display.enabled)
+            Spacer(minLength: 8)
+            Button("删除（销屏并清理）") { slotToDelete = display }
                 .foregroundColor(.red)
                 .disabled(!canDelete)
         }
@@ -1081,9 +1113,9 @@ private struct ScreenCard: View {
         case .offline:
             base.background(Capsule().fill(Color.orange)).foregroundColor(.white)
         case .idle:
-            base.overlay(Capsule().stroke(Color.secondary, lineWidth: 1)).foregroundColor(.secondary)
+            base.overlay(Capsule().stroke(.secondary, lineWidth: 1)).foregroundStyle(.secondary)
         case .disabled:
-            base.overlay(Capsule().stroke(Color.secondary, style: StrokeStyle(lineWidth: 1, dash: [3]))).foregroundColor(.secondary)
+            base.overlay(Capsule().stroke(.secondary, style: StrokeStyle(lineWidth: 1, dash: [3]))).foregroundStyle(.secondary)
         }
     }
 }
@@ -1096,11 +1128,12 @@ struct DiagnosticsPageView: View {
     @State private var sections: [DiagnosticsModel.CheckSection] = []
 
     var body: some View {
+        GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 12) {
             if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在检查…").foregroundColor(.secondary)
+                    Text("正在检查…").foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 40)
@@ -1109,10 +1142,10 @@ struct DiagnosticsPageView: View {
                     ForEach(sections) { section in
                         Text(section.header ?? "公共检查")
                             .font(.subheadline).fontWeight(.semibold)
-                            .foregroundColor(.accentColor)
+                            .foregroundStyle(.tint)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(0.06))
+                            .background(.tint.opacity(0.06))
                         ForEach(section.rows.indices, id: \.self) { index in
                             RichRow(symbol: section.rows[index].symbol,
                                     title: section.rows[index].title,
@@ -1133,6 +1166,7 @@ struct DiagnosticsPageView: View {
                     Spacer()
                 }
             }
+        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1159,6 +1193,7 @@ struct PermissionPageView: View {
     private var snapshot: PermissionStatusSnapshot { model.permissionSnapshot }
 
     var body: some View {
+        GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 12) {
             VStack(spacing: 0) {
                 RichRow(symbol: "lock.shield",
@@ -1191,8 +1226,9 @@ struct PermissionPageView: View {
                 }
             }
             .font(.caption)
-            .foregroundColor(.secondary)
+            .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

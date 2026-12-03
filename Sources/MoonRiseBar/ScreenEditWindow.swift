@@ -82,7 +82,7 @@ struct ScreenEditView: View {
             if disabledScreen {
                 Text("停用中：修改将在启用后生效")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
             Form {
                 Picker("预设", selection: $presetID) {
