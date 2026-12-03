@@ -66,16 +66,13 @@ struct ScreenCallbacks {
 
 /// Sunshine 页行内动作接线（AppController 组装）。
 struct SunshineCallbacks {
-    /// 获取/更新受管 Sunshine（按 selectedVersion；locked 与 ready 通用）。
+    /// 获取/更新受管 Sunshine（安装目标取页面 Picker 的会话选择；locked 与 ready 通用）。
+    /// 重复触发同一 tag = 重新下载该版本（原「重新获取」语义）。
     var acquire: (() -> Void)?
-    /// 重新获取（同 tag 重下）。
-    var refetch: (() -> Void)?
     /// 检查更新（手动）。
     var checkUpdates: (() -> Void)?
     /// 版本列表加载（近 20 条）。
     var loadReleases: (() -> Void)?
-    /// 版本选择变更（写入 store.selectedVersion）。
-    var setSelectedVersion: ((String) -> Void)?
 }
 
 /// 权限页状态快照（主线程每秒采集）。
@@ -110,7 +107,9 @@ final class SettingsModel: ObservableObject {
     // MARK: Sunshine 页状态（refreshScreenModel / acquire 流程驱动）
     @Published var sunshineReady = true
     @Published var sunshineInstalledVersion: String?
-    @Published var selectedVersion = "latest"
+    /// Picker 选择（会话内状态）：进页/检查更新时锚定实际安装版本，
+    /// 用户下拉即安装目标；空 = 列表未加载。
+    @Published var selectedVersion = ""
     @Published var releases: [ManagedSunshineStore.Release] = []
     @Published var latestKnown: ManagedSunshineStore.Release?
     @Published var acquirePhase: ManagedSunshineStore.Phase?
@@ -661,11 +660,6 @@ struct SunshinePageView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            if let latest = model.latestKnown, !latest.isSupported {
-                Label("最新发布 \(latest.tag) 低于支持的最低版本 \(ManagedSunshineStore.minimumSupportedVersion)", systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundColor(.orange)
-            }
         }
         }
         .padding(16)
@@ -730,39 +724,29 @@ struct SunshinePageView: View {
 
     private var versionSection: some View {
         SettingsGroupBox(title: "版本 · 支持的最低版本 \(ManagedSunshineStore.minimumSupportedVersion)") {
-            RichRow(symbol: "list.bullet", title: "版本选择",
-                    detail: "跟随最新 release，或钉住具体版本（列表按本机架构标注可获取性）") {
-                Picker("", selection: versionBinding) {
-                    Text("跟随最新").tag("latest")
-                    ForEach(model.releases) { release in
-                        HStack {
-                            Text(release.tag)
-                            if !release.isSupported {
-                                Text("不支持")
-                            }
+            RichRow(symbol: "list.bullet", title: "当前版本",
+                    detail: "正在使用的版本；下拉切换安装目标，清单仅含达标的受支持版本") {
+                HStack(spacing: 8) {
+                    Picker("", selection: versionBinding) {
+                        ForEach(model.releases.filter { $0.isSupported && $0.downloadURL != nil }) { release in
+                            Text(release.tag).tag(release.tag)
                         }
-                        .tag(release.tag)
-                        .disabled(release.downloadURL == nil)
                     }
+                    .labelsHidden()
+                    .frame(width: 200)
+                    .disabled(model.acquirePhase != nil)
+                    Button("检查更新") { model.sunshineCallbacks.checkUpdates?() }
+                        .disabled(model.acquirePhase != nil)
                 }
-                .labelsHidden()
-                .frame(width: 260)
-                .disabled(model.acquirePhase != nil)
             }
             Divider()
             RichRow(symbol: "square.and.arrow.down", title: model.sunshineReady ? "更新" : "获取",
                     detail: model.sunshineReady
-                        ? "按所选版本下载并换装（实例将串行重启，串流短暂中断）"
+                        ? "安装所选版本并换装（实例将串行重启，串流短暂中断）；重复点「更新」即重新获取所选版本"
                         : "下载所选版本并安装为受管副本") {
-                HStack(spacing: 8) {
-                    Button(model.sunshineReady ? "更新" : "获取") { model.sunshineCallbacks.acquire?() }
-                        .prominentGlassButton()
-                        .disabled(model.acquirePhase != nil)
-                    Button("重新获取") { model.sunshineCallbacks.refetch?() }
-                        .disabled(model.sunshineReady != true || model.acquirePhase != nil)
-                    Button("检查更新") { model.sunshineCallbacks.checkUpdates?() }
-                        .disabled(model.acquirePhase != nil)
-                }
+                Button(model.sunshineReady ? "更新" : "获取") { model.sunshineCallbacks.acquire?() }
+                    .prominentGlassButton()
+                    .disabled(model.acquirePhase != nil)
             }
         }
     }
@@ -850,10 +834,7 @@ struct SunshinePageView: View {
     private var versionBinding: Binding<String> {
         Binding(
             get: { model.selectedVersion },
-            set: { newValue in
-                model.selectedVersion = newValue
-                model.sunshineCallbacks.setSelectedVersion?(newValue)
-            })
+            set: { model.selectedVersion = $0 })
     }
 }
 

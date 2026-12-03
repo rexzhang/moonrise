@@ -296,11 +296,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// 获取/更新受管 Sunshine：下载 → 验签 → 停运行栈 → 原子换装 → 重建就绪栈。
     /// tag = nil 跟随最新；force=true（重新获取）语义相同（同 tag 重下）。
     @MainActor
-    private func acquireSunshine(force: Bool) {
+    private func acquireSunshine() {
         let model = SettingsCoordinator.shared.model
         guard model.acquirePhase == nil else { return }
         model.sunshineMessage = nil
-        let tag = config.sunshine.selectedVersion == "latest" ? nil : config.sunshine.selectedVersion
+        let tag = model.selectedVersion.isEmpty ? nil : model.selectedVersion
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -318,6 +318,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.startRunning()
                 Task { @MainActor in
                     model.acquirePhase = nil
+                    model.selectedVersion = ManagedSunshineStore.installedVersion().map { "v" + $0 } ?? model.selectedVersion
                     model.sunshineMessage = "已就绪" + (ManagedSunshineStore.installedVersion().map { " v\($0)" } ?? "")
                     self.refreshScreenModel()
                 }
@@ -352,6 +353,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func checkSunshineUpdates() {
         let model = SettingsCoordinator.shared.model
         model.sunshineMessage = nil
+        loadSunshineReleases()   // 检查更新 = 刷新版本清单 + 重锚当前版本显示
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -386,7 +388,18 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             do {
                 let releases = try await self.sunshineStore.fetchReleases(limit: 20)
-                Task { @MainActor in model.releases = releases }
+                let supported = releases.filter { $0.isSupported && $0.downloadURL != nil }
+                Task { @MainActor in
+                    model.releases = releases
+                    // 「当前版本」锚定实际安装版本（重启后显示仍正确）；
+                    // 未安装或安装版不在清单时，选最新受支持 tag 作安装目标
+                    let installed = ManagedSunshineStore.installedVersion().map { "v" + $0 }
+                    if let installed, supported.contains(where: { $0.tag == installed }) {
+                        model.selectedVersion = installed
+                    } else if let newest = supported.first?.tag {
+                        model.selectedVersion = newest
+                    }
+                }
             } catch {
                 Task { @MainActor in
                     model.sunshineMessage = "版本列表加载失败：" + error.localizedDescription
@@ -477,7 +490,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 lanAddresses: lan)
             model.sunshineReady = ManagedSunshineStore.isReady()
             model.sunshineInstalledVersion = ManagedSunshineStore.installedVersion()
-            model.selectedVersion = self.config.sunshine.selectedVersion
         }
     }
 
@@ -517,16 +529,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self?.resetDefaultSunshineScreenSelection()
             })
         model.sunshineCallbacks = SunshineCallbacks(
-            acquire: { [weak self] in self?.acquireSunshine(force: false) },
-            refetch: { [weak self] in self?.acquireSunshine(force: true) },
+            acquire: { [weak self] in self?.acquireSunshine() },
             checkUpdates: { [weak self] in self?.checkSunshineUpdates() },
-            loadReleases: { [weak self] in self?.loadSunshineReleases() },
-            setSelectedVersion: { [weak self] version in
-                self?.store.mutate { $0.sunshine.selectedVersion = version }
-                DispatchQueue.main.async {
-                    SettingsCoordinator.shared.model.selectedVersion = version
-                }
-            })
+            loadReleases: { [weak self] in self?.loadSunshineReleases() })
         model.diagnosticsProvider = { [weak self] completion in
             self?.runDiagnostics(completion: completion)
         }

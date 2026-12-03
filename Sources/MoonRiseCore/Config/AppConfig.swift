@@ -69,22 +69,18 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var sunshine: SunshineConfig
 
     public struct SunshineConfig: Codable, Equatable, Sendable {
-        /// Sunshine 获取策略："latest"（跟随最新 release）或钉住具体 tag（如 "v2026.1112.40957"）
-        public var selectedVersion: String
-
-        /// 启动 Sunshine 时禁用音频串流（实例 conf 的 stream_audio），默认开启
+        /// 启动 Sunshine 时禁用音频串流（实例 conf 的 stream_audio），默认开启。
+        /// 版本不再持久化：「当前版本」以实际安装的 bundle 为准，安装目标为会话内状态。
         public var disableAudioStreaming: Bool
 
-        public init(selectedVersion: String = "latest", disableAudioStreaming: Bool = true) {
-            self.selectedVersion = selectedVersion
+        public init(disableAudioStreaming: Bool = true) {
             self.disableAudioStreaming = disableAudioStreaming
         }
 
-        /// 旧配置中的 autoConfigure / configPath（旧默认实例绑定专用键）只作兼容读取，
-        /// 直接忽略——MoonRise 不再读写用户默认 Sunshine 配置。
+        /// 旧配置中的 autoConfigure / configPath / selectedVersion 只作兼容读取，
+        /// 直接忽略且不再写出（单向迁移）。
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            selectedVersion = try c.decodeIfPresent(String.self, forKey: .selectedVersion) ?? "latest"
             disableAudioStreaming = try c.decodeIfPresent(Bool.self, forKey: .disableAudioStreaming) ?? true
         }
     }

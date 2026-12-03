@@ -28,14 +28,13 @@ final class ConfigStoreTests: XCTestCase {
         let reopened = ConfigStore(defaults: defaults)
         XCTAssertFalse(reopened.config.keepHostScaling)
         XCTAssertFalse(reopened.config.sunshine.disableAudioStreaming)
-        XCTAssertEqual(reopened.config.sunshine.selectedVersion, "latest")
     }
 
-    func testSelectedVersionMutation() {
+    func testAudioMutation() {
         let defaults = freshDefaults()
         let store = ConfigStore(defaults: defaults)
-        store.mutate { $0.sunshine.selectedVersion = "v2026.1112.40957" }
-        XCTAssertEqual(store.config.sunshine.selectedVersion, "v2026.1112.40957")
+        store.mutate { $0.sunshine.disableAudioStreaming = false }
+        XCTAssertFalse(store.config.sunshine.disableAudioStreaming)
     }
 
     func testLegacyFileImportArchivesAndPopulatesBlob() throws {
@@ -46,13 +45,13 @@ final class ConfigStoreTests: XCTestCase {
 
         let legacy = dir.appendingPathComponent("config.json")
         var sample = AppConfig()
-        sample.sunshine.selectedVersion = "v2026.1112.40957"
+        sample.sunshine.disableAudioStreaming = false
         try JSONEncoder().encode(sample).write(to: legacy)
 
         let store = ConfigStore(
             defaults: defaults, legacyURL: legacy,
             allocatePort: Self.makeSequentialAllocator())
-        XCTAssertEqual(store.config.sunshine.selectedVersion, "v2026.1112.40957")
+        XCTAssertFalse(store.config.sunshine.disableAudioStreaming)
         // 种子槽迁移后必须有端口（否则实例链路不可用）
         XCTAssertNotNil(store.config.displays.first?.sunshinePort)
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path), "旧文件已改名归档")
@@ -61,7 +60,7 @@ final class ConfigStoreTests: XCTestCase {
         let reopened = ConfigStore(
             defaults: defaults, legacyURL: legacy,
             allocatePort: { _ in XCTFail("重开不应再分配端口"); return nil })
-        XCTAssertEqual(reopened.config.sunshine.selectedVersion, "v2026.1112.40957")
+        XCTAssertEqual(reopened.config.sunshine.disableAudioStreaming, false)
         XCTAssertEqual(reopened.config.displays.first?.sunshinePort, store.config.displays.first?.sunshinePort)
     }
 
