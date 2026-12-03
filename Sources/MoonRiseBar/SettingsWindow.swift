@@ -197,7 +197,7 @@ final class SettingsCoordinator {
     private var heightCancellables: Set<AnyCancellable> = []
     /// 待直达页：场景窗口有 tab 记忆恢复，页赋值须等窗口出现后（恢复之后）才生效。
     private var pendingPage: SettingsPage?
-    /// 置顶恢复任务（层级提升后的定时恢复 + 延迟重申，可取消）。
+    /// 置顶任务（激活重试 + 延迟重申，可取消；层级在窗口成为 key 后恢复常态）。
     private var frontRestoreItems: [DispatchWorkItem] = []
     /// 设置窗口出现（登记）时的钩子：AppController 在此刷新回调接线与页面数据
     /// （SettingsLink 直接开窗不经过 showSettings，模型刷新挂此钩子）。
@@ -311,30 +311,35 @@ final class SettingsCoordinator {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
-    /// 打开即置顶：转正激活 + 强制置前 + 短暂提升层级（对冲场景装配期的系统重排）；
-    /// 设置窗成为 key 或超时后恢复常态层级。
+    /// 打开即置顶：转正激活 + 强制置前 + 提升层级（对冲场景装配期的系统重排）。
+    /// 激活许可存在竞态（accessory → regular 刚切换、其他 App 持有激活）：
+    /// 0/0.15/0.45s 三轮重试，未 active 时同时调用新旧激活 API；
+    /// 层级保持 floating 直到窗口成为 key（didBecomeKey 恢复 .normal）——
+    /// 激活失败时窗口不会被常规窗口埋掉，用户点击窗口即激活并归位。
     private func raiseToFront(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         window.level = .floating
         frontRestoreItems.forEach { $0.cancel() }
         frontRestoreItems.removeAll()
-        for delay in [0.15, 0.45] {
+        for delay in [0, 0.15, 0.45] {
             let item = DispatchWorkItem { [weak window] in
                 guard let window, window.isVisible else { return }
+                if NSApp.isActive {
+                    window.makeKeyAndOrderFront(nil)
+                    return
+                }
+                if #available(macOS 14.0, *) {
+                    NSApp.activate()
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 window.orderFrontRegardless()
+                window.makeKeyAndOrderFront(nil)
             }
             frontRestoreItems.append(item)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
-        let restore = DispatchWorkItem { [weak window] in
-            window?.level = .normal
-        }
-        frontRestoreItems.append(restore)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: restore)
     }
 
     func showSettings(page: SettingsPage? = nil) {
