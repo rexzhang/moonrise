@@ -641,12 +641,10 @@ struct GeneralPageView: View {
     }
 }
 
-// MARK: - Sunshine 页面（受管来源：下载 / 更新 / 重新获取 / 检查更新）
+// MARK: - Sunshine 页面（受管来源：当前版本与更新）
 
 struct SunshinePageView: View {
     @ObservedObject var model: SettingsModel
-    /// 版本列表是否已加载（展开选择时拉取一次）
-    @State private var releasesLoaded = false
     /// 重置默认 Sunshine 屏幕选择的确认弹窗。
     @State private var showResetDefaultScreenAlert = false
 
@@ -655,8 +653,7 @@ struct SunshinePageView: View {
         VStack(alignment: .leading, spacing: 16) {
             statusSection
             versionSection
-            defaultSunshineSection
-            sunshineInfoSection
+            // 进度与结果文案紧跟版本组：反馈距离触发点一屏之内
             if model.acquirePhase != nil {
                 progressSection
             }
@@ -665,6 +662,8 @@ struct SunshinePageView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            sunshineInfoSection
+            defaultSunshineSection
         }
         }
         .padding(16)
@@ -672,8 +671,6 @@ struct SunshinePageView: View {
         .fixedSize(horizontal: false, vertical: true)
         .modifier(ContentSizeReporter { size in model.reportContentSize(size, for: .sunshine) })
         .task {
-            guard !releasesLoaded else { return }
-            releasesLoaded = true
             model.sunshineCallbacks.loadReleases?()
         }
         .alert("重置 Sunshine 的默认屏幕？", isPresented: $showResetDefaultScreenAlert) {
@@ -700,14 +697,7 @@ struct SunshinePageView: View {
             RichRow(symbol: "checkmark.seal", title: model.sunshineReady ? "就绪" : "未获取",
                     detail: model.sunshineReady
                         ? "受管副本（官方 release 下载并验签，来源路径见下方详细信息）"
-                        : "尚未获取受管 Sunshine——在下方版本区点「获取」后即可使用屏幕功能") {
-                if model.sunshineReady {
-                    Text("v\(model.sunshineInstalledVersion ?? "?")")
-                        .font(.callout).monospacedDigit()
-                } else {
-                    Text("未安装").font(.callout).foregroundStyle(.secondary)
-                }
-            }
+                        : "尚未获取受管 Sunshine——在下方版本区点「获取」后即可使用屏幕功能") {}
         }
     }
 
@@ -729,8 +719,11 @@ struct SunshinePageView: View {
 
     private var versionSection: some View {
         SettingsGroupBox(title: "版本 · 支持的最低版本 \(ManagedSunshineStore.minimumSupportedVersion)") {
-            RichRow(symbol: "list.bullet", title: "当前版本",
-                    detail: "正在使用的版本；下拉切换安装目标，清单仅含达标的受支持版本") {
+            RichRow(symbol: "list.bullet",
+                    title: model.sunshineReady ? "当前版本" : "安装版本",
+                    detail: model.sunshineReady
+                        ? "正在使用的版本；下拉切换安装目标，清单仅含达标的受支持版本"
+                        : "尚未安装——下拉选择要安装的版本，点下方「获取」开始") {
                 HStack(spacing: 8) {
                     Picker("", selection: versionBinding) {
                         ForEach(model.releases.filter { $0.isSupported && $0.downloadURL != nil }) { release in
@@ -745,7 +738,7 @@ struct SunshinePageView: View {
                 }
             }
             Divider()
-            RichRow(symbol: "square.and.arrow.down", title: model.sunshineReady ? "更新" : "获取",
+            RichRow(symbol: "square.and.arrow.down", title: "安装与更新",
                     detail: model.sunshineReady
                         ? "安装所选版本并换装（实例将串行重启，串流短暂中断）；重复点「更新」即重新获取所选版本"
                         : "下载所选版本并安装为受管副本") {
@@ -774,12 +767,11 @@ struct SunshinePageView: View {
 
     private var sunshineInfoSection: some View {
         SettingsGroupBox(title: "Sunshine 信息") {
-            DisclosureGroup("详细信息", isExpanded: $infoExpanded) {
+            DisclosureGroup(isExpanded: $infoExpanded) {
                 VStack(alignment: .leading, spacing: 6) {
                     infoRow("受管 bundle", Paths.managedSunshineBundleURL.path)
                     infoRow("可执行文件", Paths.managedSunshineExecutableURL.path)
                     infoRow("本机架构", ManagedSunshineStore.archAssetName)
-                    infoRow("托盘", "system_tray = disabled（已抑制）")
                     ForEach(model.summaries.sorted { $0.slotNumber < $1.slotNumber }) { summary in
                         Text(summary.name)
                             .font(.callout).fontWeight(.semibold)
@@ -795,6 +787,14 @@ struct SunshinePageView: View {
                         infoRow("output_name", summary.displayID.map(String.init) ?? "（无）")
                     }
                 }
+                .padding(.vertical, 6)
+            } label: {
+                // 自定义 label 撑满整行：整行宽度都可点击展开/收起
+                HStack {
+                    Text("详细信息")
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
                 .padding(.vertical, 6)
             }
             .font(.callout)
