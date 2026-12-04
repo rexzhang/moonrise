@@ -55,8 +55,9 @@ struct ScreenCallbacks {
     var setKeepHostScaling: ((Bool) -> Void)?
     var setDisableAudioStreaming: ((Bool) -> Void)?
     var setLoginItem: ((Bool) -> Void)?
-    var restartAllInstances: (() -> Void)?
-    var resyncAll: (() -> Void)?
+    /// 维护动作：completion 在动作完成后主线程回调（通用页反馈闭环）。
+    var restartAllInstances: ((@escaping () -> Void) -> Void)?
+    var resyncAll: ((@escaping () -> Void) -> Void)?
     var requestCapturePermission: (() -> Void)?
     var requestInputControlPermission: (() -> Void)?
     var openCaptureSystemSettings: (() -> Void)?
@@ -146,6 +147,27 @@ final class SettingsModel: ObservableObject {
 
     func summary(for slotID: UUID) -> AppController.ScreenSummary? {
         summaries.first { $0.slotID == slotID }
+    }
+
+    /// 维护动作执行状态（通用页「重启全部实例」/「重新同步」的反馈闭环）。
+    @Published var maintenanceBusy = false
+    @Published var maintenanceMessage: String?
+
+    /// 维护动作统一反馈：忙 → 完成 → 5 秒消退。
+    func runMaintenance(_ action: ((@escaping () -> Void) -> Void)?) {
+        guard !maintenanceBusy, let action else { return }
+        maintenanceBusy = true
+        maintenanceMessage = "执行中…"
+        action { [weak self] in
+            self?.maintenanceBusy = false
+            self?.maintenanceMessage = "已完成"
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                if self?.maintenanceMessage == "已完成" {
+                    self?.maintenanceMessage = nil
+                }
+            }
+        }
     }
 
     /// 权限快照轮询（权限页生命周期驱动；采集节奏归 store，视图只渲染）。
@@ -579,19 +601,31 @@ struct GeneralPageView: View {
             }
             SettingsGroupBox(title: "系统") {
                 RichRow(symbol: "power", title: "开机自启",
-                        detail: "登录时自动启动 MoonRise（菜单栏无此项）") {
+                        detail: "登录时自动启动 MoonRise") {
                     Toggle("", isOn: loginBinding).labelsHidden().toggleStyle(.switch)
                         .accessibilityLabel("开机自启")
                 }
-                Divider()
+            }
+            SettingsGroupBox(title: "维护") {
                 RichRow(symbol: "arrow.triangle.2.circlepath", title: "重启全部实例",
-                        detail: "全部屏实例串行重启") {
-                    Button("重启") { model.callbacks.restartAllInstances?() }
+                        detail: "全部屏实例串行重启（串流短暂中断）") {
+                    Button("重启") { model.runMaintenance(model.callbacks.restartAllInstances) }
+                        .disabled(model.maintenanceBusy)
                 }
                 Divider()
                 RichRow(symbol: "arrow.clockwise", title: "重新同步",
-                        detail: "diff 收敛 + 逐实例 conf 对账，值变才重启") {
-                    Button("同步") { model.callbacks.resyncAll?() }
+                        detail: "按当前配置重建全部屏幕与实例设置（值变才重启）") {
+                    Button("同步") { model.runMaintenance(model.callbacks.resyncAll) }
+                        .disabled(model.maintenanceBusy)
+                }
+                if let status = model.maintenanceMessage {
+                    Divider()
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                 }
             }
         }
@@ -767,8 +801,26 @@ struct SunshinePageView: View {
 
     private var sunshineInfoSection: some View {
         SettingsGroupBox(title: "Sunshine 信息") {
-            DisclosureGroup(isExpanded: $infoExpanded) {
-                VStack(alignment: .leading, spacing: 6) {
+            VStack(spacing: 0) {
+                // 整行 Button：点击区覆盖「详细信息」文字、中间空隙与折叠箭头本体
+                // （DisclosureGroup 系统箭头渲染在 label 边界外，点不到）
+                Button {
+                    withAnimation { infoExpanded.toggle() }
+                } label: {
+                    HStack {
+                        Text("详细信息")
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(infoExpanded ? 90 : 0))
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                if infoExpanded {
+                    VStack(alignment: .leading, spacing: 6) {
                     infoRow("受管 bundle", Paths.managedSunshineBundleURL.path)
                     infoRow("可执行文件", Paths.managedSunshineExecutableURL.path)
                     infoRow("本机架构", ManagedSunshineStore.archAssetName)
@@ -788,14 +840,7 @@ struct SunshinePageView: View {
                     }
                 }
                 .padding(.vertical, 6)
-            } label: {
-                // 自定义 label 撑满整行：整行宽度都可点击展开/收起
-                HStack {
-                    Text("详细信息")
-                    Spacer(minLength: 8)
                 }
-                .contentShape(Rectangle())
-                .padding(.vertical, 6)
             }
             .font(.callout)
             .padding(.horizontal, 4)
@@ -875,18 +920,6 @@ struct ScreensPageView: View {
         GlassSurfaceContainer(spacing: 12) {
             VStack(alignment: .leading, spacing: 12) {
                 ipSection
-                HStack {
-                    Text("状态即时更新")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("添加屏幕…") {
-                        Log.info("添加屏幕：openWindow(moonrise.add) 调用")
-                        openWindow(id: "moonrise.add")
-                    }
-                    .prominentGlassButton()
-                    .disabled(!model.sunshineReady)
-                }
                 let sorted = model.displays.sorted { $0.slotNumber < $1.slotNumber }
                 if sorted.isEmpty {
                     emptyState
@@ -900,6 +933,14 @@ struct ScreensPageView: View {
                         callbacks: model.callbacks,
                         openWindow: openWindow)
                         .disabled(!model.sunshineReady)
+                }
+                HStack {
+                    Spacer()
+                    Button("添加屏幕…") {
+                        openWindow(id: "moonrise.add")
+                    }
+                    .prominentGlassButton()
+                    .disabled(!model.sunshineReady)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Retina 指引（公共信息）")
@@ -923,11 +964,16 @@ struct ScreensPageView: View {
 
     /// 公共信息：本机全部有效 IPv4（多屏共用，只展示）。
     private var ipSection: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("本机 IP 地址 · 多屏共用")
                 .font(.subheadline).fontWeight(.semibold)
                 .foregroundStyle(.secondary)
-            HStack(spacing: 8) {
+            // 自适应网格换行：任意数量 IP 不溢出（虚拟桥/多网卡场景；SwiftUI Flow 无 macOS 版）
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 115), spacing: 8)],
+                alignment: .leading,
+                spacing: 6
+            ) {
                 ForEach(model.lanAddresses, id: \.self) { ip in
                     Text(ip)
                         .font(.system(.caption, design: .monospaced))
@@ -946,7 +992,7 @@ struct ScreensPageView: View {
                 .foregroundStyle(.secondary)
             Text("还没有扩展屏幕")
                 .font(.headline)
-            Text("点上方「添加屏幕…」创建第一块屏：可选 MacBook / iPad 等预设，或自定义规格。创建后在 Moonlight 手动添加对应的 IP:端口 即可连接。")
+            Text("点下方「添加屏幕…」创建第一块屏：可选 MacBook / iPad 等预设，或自定义规格。创建后在 Moonlight 手动添加对应的 IP:端口 即可连接。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1028,6 +1074,8 @@ private struct ScreenCard: View {
             Spacer()
             Text(summary?.syncStatus ?? "")
                 .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .foregroundStyle(.secondary)
         }
     }
@@ -1112,11 +1160,13 @@ struct DiagnosticsPageView: View {
     @ObservedObject var model: SettingsModel
     @State private var loading = true
     @State private var sections: [DiagnosticsModel.CheckSection] = []
+    /// 结果容器实测高度（滚动区按它收紧或钳制滚动）。
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 12) {
-            if loading {
+            if sections.isEmpty && loading {
+                // 首次进入（无旧结果）的占位
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("正在检查…").foregroundStyle(.secondary)
@@ -1124,41 +1174,58 @@ struct DiagnosticsPageView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 40)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(sections) { section in
-                        Text(section.header ?? "公共检查")
-                            .font(.subheadline).fontWeight(.semibold)
-                            .foregroundStyle(.tint)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 8)
-                            .background(.tint.opacity(0.06))
-                        ForEach(section.rows.indices, id: \.self) { index in
-                            RichRow(symbol: section.rows[index].symbol,
-                                    title: section.rows[index].title,
-                                    detail: section.rows[index].detail) {
-                                Text(section.rows[index].status.badge).font(.caption)
+                // 结果区：内容实测高度 ≤ 钳制值时按内容收紧；超出则在窗内滚动
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(sections) { section in
+                            Text(section.header ?? "公共检查")
+                                .font(.subheadline).fontWeight(.semibold)
+                                .foregroundStyle(.tint)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 8)
+                                .background(.tint.opacity(0.06))
+                            ForEach(section.rows.indices, id: \.self) { index in
+                                RichRow(symbol: section.rows[index].symbol,
+                                        title: section.rows[index].title,
+                                        detail: section.rows[index].detail) {
+                                    Text(section.rows[index].status.badge).font(.caption)
+                                }
+                                if index < section.rows.count - 1 {
+                                    Divider()
+                                }
                             }
-                            if index < section.rows.count - 1 {
-                                Divider()
-                            }
+                            Divider()
                         }
-                        Divider()
+                    }
+                    .glassSurface(cornerRadius: 10)
+                    .modifier(ContentSizeReporter { size in contentHeight = size.height })
+                }
+                .frame(height: scrollHeight)
+            }
+            HStack {
+                Spacer()
+                Button { reload() } label: {
+                    HStack(spacing: 6) {
+                        if loading {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("重新检查")
                     }
                 }
-                .glassSurface(cornerRadius: 10)
-                HStack {
-                    Spacer()
-                    Button("重新检查") { reload() }
-                    Spacer()
-                }
+                .disabled(loading)
+                Spacer()
             }
-        }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
         .modifier(ContentSizeReporter { size in model.reportContentSize(size, for: .diagnostics) })
         .task { reload() }
+    }
+
+    /// 滚动区高度：按内容实测值收紧，超出主屏可用余量时钳制并滚动。
+    private var scrollHeight: CGFloat? {
+        guard contentHeight > 0 else { return nil }
+        return min(contentHeight, max(200, primaryVisibleFrame().height - 190))
     }
 
     /// 切入即检查 / 手动重跑（后台执行，主线程回调）。

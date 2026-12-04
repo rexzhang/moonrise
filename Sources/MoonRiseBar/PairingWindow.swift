@@ -21,6 +21,8 @@ final class PairingModel: ObservableObject {
     @Published var result: (text: String, ok: Bool)?
     /// 本轮配对已成功（停轮询，界面只显示成功态）。
     @Published var pairedDone = false
+    /// PIN 提交进行中（按钮禁用 + spinner，防重复提交）。
+    @Published var submitting = false
     @Published var credentials: InstanceWebAPI.Credentials?
 
     private var connection: InstanceWebAPI.Connection?
@@ -43,15 +45,33 @@ final class PairingModel: ObservableObject {
                 }
                 return
             }
-            phase = .fallback(connection.isPinned
-                ? "该实例使用自设 Web UI 凭据（或实例未就绪），请到 Web UI 配对"
-                : "无法确认端口上的服务属于本屏实例（证书缺失或不符），已停止自动配对")
+            phase = .fallback(await Self.fallbackMessage(connection: connection))
         }
     }
 
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    /// 预置失败后的原因细分：预置超时（最长 12 秒）后单次探测，
+    /// 区分已自设凭据 / 证书缺失 / 实例不可达 / 预置未完成。
+    private static func fallbackMessage(connection: InstanceWebAPI.Connection) async -> String {
+        let probe = await InstanceWebAPI.probeWebUI(connection: connection)
+        if probe == .configured {
+            return "该实例已设置 Web UI 凭据，请到 Web UI 配对"
+        }
+        if !connection.isPinned {
+            return "无法确认端口身份（证书缺失）——已停止自动配对"
+        }
+        switch probe {
+        case .offline:
+            return "实例未运行或不可达——请先在屏幕管理页启用/重启该屏，再重开配对窗口"
+        case .empty:
+            return "实例 Web 凭据预置未完成，请重开配对窗口重试"
+        case .configured:
+            return "该实例已设置 Web UI 凭据，请到 Web UI 配对"
+        }
     }
 
     func poll() async {
@@ -73,7 +93,7 @@ final class PairingModel: ObservableObject {
     }
 
     func submit() {
-        guard let connection else { return }
+        guard let connection, !submitting else { return }
         guard let device = devices.first(where: { $0.id == selectedDeviceID }) else { return }
         guard let credentials else {
             result = ("✗ 实例 Web 凭据未预置", false)
@@ -82,7 +102,9 @@ final class PairingModel: ObservableObject {
         let pairingID = device.id
         let deviceName = device.name
         Log.info("配对提交：设备=\(deviceName) pairing_id=\(pairingID) pin=\(pin)")
+        submitting = true
         Task {
+            defer { submitting = false }
             do {
                 let paired = try await InstanceWebAPI.submitPin(
                     connection: connection,
@@ -177,8 +199,11 @@ struct PairingView: View {
                         TextField("4 位数字", text: $model.pin)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 100)
+                        if model.submitting {
+                            ProgressView().controlSize(.small)
+                        }
                         Button("提交配对") { model.submit() }
-                            .disabled(!InstanceWebAPI.isValidPin(model.pin) || model.selectedDeviceID == nil)
+                            .disabled(!InstanceWebAPI.isValidPin(model.pin) || model.selectedDeviceID == nil || model.submitting)
                     }
                 }
                 if let result = model.result {

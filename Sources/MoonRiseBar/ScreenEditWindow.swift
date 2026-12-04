@@ -84,45 +84,70 @@ struct ScreenEditView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Form {
-                Picker("预设", selection: $presetID) {
-                    Text("自定义（当前值）").tag(ScreenEditView.customPresetID)
-                    Section("MacBook") {
-                        ForEach(DisplayPresets.macbook) { presetTag($0) }
+            GlassSurfaceContainer(spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {
+                    SettingsGroupBox(title: "预设") {
+                        RichRow(symbol: "square.grid.2x2", title: "选择预设",
+                                detail: "填充下方规格；再手改字段不回弹选择器") {
+                            Picker("", selection: $presetID) {
+                                Text("自定义（当前值）").tag(ScreenEditView.customPresetID)
+                                Section("MacBook") {
+                                    ForEach(DisplayPresets.macbook) { presetTag($0) }
+                                }
+                                Section("iPad") {
+                                    ForEach(DisplayPresets.ipad) { presetTag($0) }
+                                }
+                                Section("Apple 显示器") {
+                                    ForEach(DisplayPresets.appleDisplay) { presetTag($0) }
+                                }
+                                Section("通用") {
+                                    ForEach(DisplayPresets.general) { presetTag($0) }
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 220)
+                        }
                     }
-                    Section("iPad") {
-                        ForEach(DisplayPresets.ipad) { presetTag($0) }
+                    SettingsGroupBox(title: "规格") {
+                        RichRow(symbol: "character.cursor.ibeam", title: "名称",
+                                detail: !isAdd && name != original?.name
+                                    ? "⚠ 改名将重置该屏位置与 Retina 记忆"
+                                    : "客户端连接后显示的主机名") {
+                            TextField("", text: $name)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 200)
+                        }
+                        Divider()
+                        RichRow(symbol: "ruler", title: "宽 × 高",
+                                detail: "范围 64–16384；HiDPI 建议偶数尺寸") {
+                            HStack(spacing: 8) {
+                                TextField("宽", value: $width, formatter: NumberFormatter())
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 78)
+                                TextField("高", value: $height, formatter: NumberFormatter())
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 78)
+                            }
+                        }
+                        Divider()
+                        RichRow(symbol: "speedometer", title: "刷新率",
+                                detail: "虚拟屏支持的固定刷新档位") {
+                            Picker("", selection: $refreshRate) {
+                                ForEach(refreshChoices, id: \.self) { Text("\($0) Hz").tag($0) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 200)
+                        }
+                        Divider()
+                        RichRow(symbol: "display.2", title: "HiDPI",
+                                detail: "逻辑模式由系统倍化合成，Moon 端全倍 Retina") {
+                            Toggle("", isOn: $hiDPI)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .accessibilityLabel("HiDPI")
+                        }
                     }
-                    Section("Apple 显示器") {
-                        ForEach(DisplayPresets.appleDisplay) { presetTag($0) }
-                    }
-                    Section("通用") {
-                        ForEach(DisplayPresets.general) { presetTag($0) }
-                    }
                 }
-                .onChange(of: presetID) { newID in
-                    // 选预设即填充规格（HiDPI 随预设标记）；再手改字段不回弹选择器
-                    guard newID != Self.customPresetID,
-                          let preset = DisplayPresets.all.first(where: { $0.id == newID }) else { return }
-                    width = preset.width
-                    height = preset.height
-                    refreshRate = preset.refreshRate
-                    hiDPI = preset.hiDPI
-                }
-                TextField("名称", text: $name)
-                if !isAdd && name != original?.name {
-                    Text("⚠ 改名将重置该屏位置与 Retina 记忆")
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                }
-                HStack {
-                    TextField("宽", value: $width, formatter: NumberFormatter())
-                    TextField("高", value: $height, formatter: NumberFormatter())
-                }
-                Picker("刷新率", selection: $refreshRate) {
-                    ForEach(refreshChoices, id: \.self) { Text("\($0) Hz").tag($0) }
-                }
-                Toggle("HiDPI", isOn: $hiDPI)
             }
             if let inlineError {
                 Text("✗ \(inlineError)")

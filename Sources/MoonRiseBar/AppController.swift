@@ -285,10 +285,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func resyncAll() {
-        runBusy {
+    private func resyncAll(handler: @escaping () -> Void) {
+        runBusy({
             self.reconcileNow()
-        }
+        }, completion: handler)
     }
 
     // MARK: - Sunshine 受管获取
@@ -408,20 +408,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func restartAllInstances() {
-        runBusy {
+    private func restartAllInstances(handler: @escaping () -> Void) {
+        runBusy({
             // registry 实际持有的实例串行重启（不按当前配置过滤）
             for manager in self.registry?.allManagers() ?? [] {
                 try? manager.restart()
             }
-        }
+        }, completion: handler)
     }
 
     /// 禁用音频串流（设置通用页）：值变才重启受影响实例（精确到实例）。
     private func toggleAudioStreaming(disabled: Bool) {
         guard config.sunshine.disableAudioStreaming != disabled else { return }
         store.mutate { $0.sunshine.disableAudioStreaming = disabled }
-        resyncAll()
+        resyncAll(handler: {})
     }
 
     /// 诊断页数据源：主线程快照 → 后台跑检查 → 主线程回调（设置窗口「切入即检查」）。
@@ -516,8 +516,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             },
             setDisableAudioStreaming: { [weak self] disabled in self?.toggleAudioStreaming(disabled: disabled) },
             setLoginItem: { [weak self] enabled in self?.setLoginItem(enabled) },
-            restartAllInstances: { [weak self] in self?.restartAllInstances() },
-            resyncAll: { [weak self] in self?.resyncAll() },
+            restartAllInstances: { [weak self] handler in self?.restartAllInstances(handler: handler) },
+            resyncAll: { [weak self] handler in self?.resyncAll(handler: handler) },
             requestCapturePermission: { CapturePermission.request() },
             requestInputControlPermission: { CapturePermission.requestInputControl() },
             openCaptureSystemSettings: {
@@ -828,7 +828,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.restartedSunshineAfterGrant = true
                 self.lastCapturePermission = granted
                 Log.info("屏幕捕获权限已授予，重启全部实例重跑编码器探测")
-                self.restartAllInstances()
+                self.restartAllInstances(handler: {})
             }
         }
     }

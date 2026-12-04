@@ -44,18 +44,21 @@ struct MoonRiseApp: App {
                 .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
+        .defaultPosition(.center)
 
         WindowGroup("配对", id: "moonrise.pairing", for: UUID.self) { $slotID in
             PairingWindowRootView(slotID: $slotID)
                 .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
+        .defaultPosition(.center)
 
         Window("添加屏幕", id: "moonrise.add") {
             AddWindowRootView()
                 .tint(Color.moonriseAccent)
         }
         .windowResizability(.contentSize)
+        .defaultPosition(.center)
     }
 
     // MARK: - 菜单项（标准菜单）
