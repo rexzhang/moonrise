@@ -19,36 +19,25 @@ MoonRise 是一款菜单栏应用：在 host 上创建 HiDPI 虚拟屏幕（默�
 - 全托管串流：Sunshine 官方包在 App 内一键获取，全部实例作为子进程运行（独立端口/凭据/数据目录），无需手动配置，与独立 Sunshine 互不干扰
 - App 内配对：点「配对…」输入客户端显示的 PIN 即完成，无需登录 Sunshine 管理界面；配对通道按屏证书校验，不向身份不符的端口发送凭据
 
+Moon 端推荐 Moonlight macOS Enhanced（原生客户端），详见 docs/install.md。
+
 ## 快速开始
 
-前提：host 为 macOS 14+（Apple Silicon / Intel），装有 Xcode 命令行工具；Moon 端另装 Moonlight 客户端（macOS 推荐 Moonlight macOS Enhanced，见 docs/install.md）。
+推荐方式——把仓库网址交给 AI agent，由它辅导你完成部署：
 
-Clone 本仓库后，在 host 上执行：
+1. 把本仓库网址粘贴给**能在你本机执行命令的 AI agent**（如 Claude Code 终端）：
+   > 帮我部署 MoonRise 到本机：https://github.com/rexzhang/moonrise
+2. agent 会按仓库内的部署手册（docs/agent-deploy.md）核查环境、执行签名与安装、辅导你完成系统内的授权与连接设置，并在每一步给出验证锚点
 
-```bash
-# 1. 生成自签签名证书（一次性，弹框点"始终信任"）
-bash scripts/make-cert.sh --trust
-
-# 2. 编译、签名并安装到 /Applications
-bash scripts/install-app.sh
-
-# 3. 启动（菜单栏形态运行）
-open /Applications/MoonRise.app
-```
-
-首次启动按指引完成四步（详见 docs/install.md）：
-
-1. 获取 Sunshine：自动打开设置「Sunshine」页，点「获取」从 GitHub Releases 下载官方版本（自动验签），完成后屏幕功能解锁
-2. 授权：「权限」页允许「屏幕捕获」与「输入控制」两项（授权对象是 MoonRise）
-3. Retina 与排列：系统设置 → 显示器 选中 "Moon"，分辨率选 1280×800（"看起来像"），并把排列位置拖到主屏旁——分辨率与位置一起调整，macOS 会记住
-4. 连接：Moon 端 Moonlight 手动添加 `本机IP:端口`（屏幕卡片徽章处查看）→ 输入 PIN 配对 → 分辨率 2560×1600 / 60fps / H.264 / 60 Mbps / 全屏，音量 0（自动发现按 IP 去重不可靠，手动添加为准）
+不使用 AI agent？手动部署与全部细节见 docs/install.md（安装 → 首次设置 → 连接）。
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| docs/install.md | 安装、首次设置、界面导览、配对、多扩展屏、卸载 |
-| docs/troubleshooting.md | 权限、显示、配对、进程、多屏常见问题排障 |
+| docs/agent-deploy.md | AI agent 辅导部署手册：前提核查、六阶段流程、验证锚点、故障映射（agent 主读） |
+| docs/install.md | 完整参考：安装、首次设置、界面导览、配对、多扩展屏、卸载 |
+| docs/troubleshooting.md | 症状 → 对策排障索引 |
 | docs/development.md | 构建、测试、架构与原理、签名阶梯、约束（开发者） |
 | Plans/implementation-plan.md | 设计决策与实测结论记录（动 VirtualDisplay 层前必读） |
 | Plans/multi-display-spike.md | 多屏与多实例实测结论（动 Sunshine 集成层前必读） |
