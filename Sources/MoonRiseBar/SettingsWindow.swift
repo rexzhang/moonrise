@@ -42,6 +42,9 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
 // MARK: - 行内动作接线（AppController 组装）
 
+/// 零参主线程完成回调（任务完成后回到主 actor 执行）。
+typealias MainActorCompletion = @MainActor () -> Void
+
 struct ScreenCallbacks {
     /// 启用/停用（第二参：来自菜单行——失败走错误弹框；来自卡片——失败就地报错）。
     var toggleEnabled: ((DisplayConfig, Bool) -> Void)?
@@ -56,8 +59,8 @@ struct ScreenCallbacks {
     var setDisableAudioStreaming: ((Bool) -> Void)?
     var setLoginItem: ((Bool) -> Void)?
     /// 维护动作：completion 在动作完成后主线程回调（通用页反馈闭环）。
-    var restartAllInstances: ((@escaping () -> Void) -> Void)?
-    var resyncAll: ((@escaping () -> Void) -> Void)?
+    var restartAllInstances: ((@escaping MainActorCompletion) -> Void)?
+    var resyncAll: ((@escaping MainActorCompletion) -> Void)?
     var requestCapturePermission: (() -> Void)?
     var requestInputControlPermission: (() -> Void)?
     var openCaptureSystemSettings: (() -> Void)?
@@ -96,7 +99,7 @@ final class SettingsModel: ObservableObject {
     @Published var errors: [UUID: String] = [:]
     var callbacks = ScreenCallbacks()
     /// 诊断页数据源：主线程快照 → 后台检查 → 主线程回调（AppController 提供）。
-    var diagnosticsProvider: ((@escaping ([DiagnosticsModel.CheckSection]) -> Void) -> Void)?
+    var diagnosticsProvider: ((@escaping @MainActor ([DiagnosticsModel.CheckSection]) -> Void) -> Void)?
     /// 权限页数据源（AppController 提供，主线程采集）。
     var permissionProvider: (() -> PermissionStatusSnapshot?)?
     /// 权限页快照（模型按秒轮询刷新，视图只读）。
@@ -154,7 +157,7 @@ final class SettingsModel: ObservableObject {
     @Published var maintenanceMessage: String?
 
     /// 维护动作统一反馈：忙 → 完成 → 5 秒消退。
-    func runMaintenance(_ action: ((@escaping () -> Void) -> Void)?) {
+    func runMaintenance(_ action: ((@escaping MainActorCompletion) -> Void)?) {
         guard !maintenanceBusy, let action else { return }
         maintenanceBusy = true
         maintenanceMessage = "执行中…"
@@ -215,7 +218,8 @@ final class SettingsCoordinator {
     static let shared = SettingsCoordinator()
     let model = SettingsModel()
     private weak var settingsWindow: NSWindow?
-    private var observers: [NSObjectProtocol] = []
+    /// nonisolated(unsafe)：仅 deinit（非隔离）读取以移除观察者，写入全部在主 actor。
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private var heightCancellables: Set<AnyCancellable> = []
     /// 待直达页：场景窗口有 tab 记忆恢复，页赋值须等窗口出现后（恢复之后）才生效。
     private var pendingPage: SettingsPage?
@@ -238,48 +242,49 @@ final class SettingsCoordinator {
         // 场景窗口可见时登记：SwiftUI 场景窗口自带 identifier，不能靠 nil 判定——
         // 设置窗口未在显示时，首个新出现的 titled 窗口即设置窗口；其余未带 moonrise.
         // 标识的一律归为场景子窗口（子窗口只可能从设置页打开，时序无歧义）。
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                self?.handleOcclusionChange(note)
-            }
-        })
+        observeWindow(NSWindow.didChangeOcclusionStateNotification) { [weak self] window in
+            self?.handleOcclusionChange(window)
+        }
         // 项目 UI 标准：窗口尺寸变化（内容驱动）后自动居中（用户改宽的设置窗口不干预）。
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSWindow.didResizeNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                self?.handleWindowResize(note)
-            }
-        })
+        observeWindow(NSWindow.didResizeNotification) { [weak self] window in
+            self?.handleWindowResize(window)
+        }
         // 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                self?.handleWindowBecomeKey(note)
-            }
-        })
+        observeWindow(NSWindow.didBecomeKeyNotification) { [weak self] window in
+            self?.handleWindowBecomeKey(window)
+        }
         // 最后一个 MoonRise 窗口关闭 → 回到纯菜单栏形态（.accessory）。
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                // willClose 时窗口仍标记可见——异步等关闭完成后检查
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.updateActivationPolicy(excluding: self.closingWindow(from: note))
-                    }
+        observeWindow(NSWindow.willCloseNotification) { [weak self] window in
+            // willClose 时窗口仍标记可见——异步等关闭完成后检查
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateActivationPolicy(excluding: window)
                 }
+            }
+        }
+    }
+
+    /// 注册窗口通知观察者：回调固定在主队列，取出窗口引用后回到主 actor 执行。
+    private func observeWindow(
+        _ name: Notification.Name,
+        handler: @escaping @MainActor (NSWindow?) -> Void
+    ) {
+        observers.append(NotificationCenter.default.addObserver(
+            forName: name, object: nil, queue: .main
+        ) { note in
+            // NSWindow 是主 actor 类型（Sendable）；Notification 本身非 Sendable，
+            // 不能整体发送进主 actor 闭包，故只取窗口引用再回到主 actor。
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                handler(window)
             }
         })
     }
 
     /// occlusion 登记与场景子窗识别（主线程；见 init 注册处）。
-    private func handleOcclusionChange(_ note: Notification) {
-        guard let window = note.object as? NSWindow,
+    private func handleOcclusionChange(_ window: NSWindow?) {
+        guard let window,
               window.occlusionState.contains(.visible),
               window.styleMask.contains(.titled) else { return }
         if window !== settingsWindow, settingsWindow?.isVisible != true {
@@ -309,8 +314,8 @@ final class SettingsCoordinator {
     }
 
     /// 窗口尺寸变化（内容驱动）后自动居中。
-    private func handleWindowResize(_ note: Notification) {
-        guard let window = note.object as? NSWindow,
+    private func handleWindowResize(_ window: NSWindow?) {
+        guard let window,
               window.identifier?.rawValue.hasPrefix("moonrise.") == true,
               window.isVisible else { return }
         if window === settingsWindow, abs(window.frame.width - 780) > 1 { return }
@@ -318,15 +323,9 @@ final class SettingsCoordinator {
     }
 
     /// 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）。
-    private func handleWindowBecomeKey(_ note: Notification) {
-        guard let window = note.object as? NSWindow,
-              window === settingsWindow else { return }
+    private func handleWindowBecomeKey(_ window: NSWindow?) {
+        guard let window, window === settingsWindow else { return }
         window.level = .normal
-    }
-
-    /// 从 willClose 通知提取关闭中的窗口。
-    private func closingWindow(from note: Notification) -> NSWindow? {
-        note.object as? NSWindow
     }
 
     deinit {
@@ -440,7 +439,8 @@ final class SettingsCoordinator {
 
 // MARK: - 布局助手
 
-/// 项目 UI 标准：窗口在主屏可视区内居中。
+/// 项目 UI 标准：窗口在主屏可视区内居中（AppKit 窗口 API 要求主 actor）。
+@MainActor
 func centerOnMainScreen(_ window: NSWindow) {
     let visible = primaryVisibleFrame()
     var frame = window.frame
@@ -449,7 +449,8 @@ func centerOnMainScreen(_ window: NSWindow) {
     window.setFrame(frame, display: true, animate: false)
 }
 
-/// 主屏（origin 0,0 的显示器）可视区。
+/// 主屏（origin 0,0 的显示器）可视区（NSScreen 要求主 actor）。
+@MainActor
 func primaryVisibleFrame() -> NSRect {
     let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.main
     return primary?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1920, height: 1055)

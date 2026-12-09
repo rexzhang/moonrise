@@ -30,7 +30,7 @@ public enum InstanceWebAPIError: LocalizedError {
 /// pin 服务端叶证书——不匹配即取消请求，凭据与写操作绝不发往身份不符的端口；不跟随重定向。
 public enum InstanceWebAPI {
     /// 实例 Web UI 凭据（MoonRise 生成）。
-    public struct Credentials: Codable, Equatable {
+    public struct Credentials: Codable, Equatable, Sendable {
         public var username: String
         public var password: String
 
@@ -47,7 +47,7 @@ public enum InstanceWebAPI {
         public let address: String
     }
 
-    public enum ProbeResult: Equatable {
+    public enum ProbeResult: Equatable, Sendable {
         case empty          // 凭据为空（预期内的 /welcome 跳转）
         case configured     // 已设凭据（401）
         case offline        // 不可达 / 身份不符
@@ -127,7 +127,7 @@ public enum InstanceWebAPI {
     private static let log = Logger(subsystem: "com.rexzhang.moonrise", category: "pairing")
 
     /// 逐槽 Web 连接：一次配对/预置流程共用（停机或重启即整体废弃——证书与端口都锚定该槽该代）。
-    public final class Connection {
+    public final class Connection: Sendable {
         public let webPort: Int
         /// 期望的服务端叶证书 DER（槽内 cacert.pem）；缺失 = 无法 pin（全部请求拒绝）。
         private let expectedCertificate: Data?

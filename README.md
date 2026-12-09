@@ -3,7 +3,7 @@
 <p align="center"><img src="assets/brand/logo/moonrise-icon-256.png" width="128" alt="MoonRise"></p>
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-1B2A4A)](https://github.com/rexzhang/moonrise)
-[![Swift](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](https://github.com/rexzhang/moonrise)
+[![Swift](https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white)](https://github.com/rexzhang/moonrise)
 [![License](https://img.shields.io/badge/license-MPL--2.0-2E7D32)](https://github.com/rexzhang/moonrise)
 
 仓库：https://github.com/rexzhang/moonrise

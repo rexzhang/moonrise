@@ -15,10 +15,15 @@ public struct HostDisplayModeRecord {
 }
 
 public enum HostDisplayModeKeeper {
-    private static var records: [HostDisplayModeRecord] = []
+    /// 快照为进程级共享状态：建屏在后台队列调用，退出恢复在主线程调用；
+    /// snapshot 与 restoreAll 在同一把锁下互斥执行。
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var records: [HostDisplayModeRecord] = []
 
     /// 快照当前全部活动显示器的模式（host 模式基线）
     public static func snapshot(excluding excluded: CGDirectDisplayID? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
         records.removeAll()
         var count: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &count)
@@ -37,6 +42,8 @@ public enum HostDisplayModeKeeper {
 
     /// 拓扑变化后恢复：当前模式与快照不一致的显示器回设为快照模式
     public static func restoreAll() {
+        lock.lock()
+        defer { lock.unlock() }
         for record in records {
             let current = CGDisplayCopyDisplayMode(record.displayID)
             let sameMode = current.map {

@@ -34,7 +34,7 @@ bash scripts/install-app.sh
   - State/：StateFile（运行态落盘，只写不读）
   - Display/：HostDisplayModeKeeper（host 缩放基线保持）
   - Support/：Fnv1a、Log、Paths
-- Sources/MoonRiseBar：菜单栏 App（MoonRiseApp @main 场景定义、AppController 相位与编排、DisplayOrchestrator 建屏与收敛执行、SettingsWindow 设置五页 + 修改/添加视图、PairingWindow、ScreenEditWindow、DiagnosticsWindow 诊断检查模型、BrandGlyph、ListContentHeightKey）
+- Sources/MoonRiseBar：菜单栏 App（MoonRiseApp @main 场景定义、AppController 相位与编排、DisplayOrchestrator 建屏与收敛执行、SettingsWindow 设置五页 + 修改/添加视图、PairingWindow、ScreenEditWindow、DiagnosticsWindow 诊断检查模型、BrandGlyph、ListContentSizeKey）
 - Tests/MoonRiseCoreTests：核心库单测
 - AGENTS.md：AI 编码代理的项目规则（硬约束清单，改动 VirtualDisplay 层前必读）
 - Plans/implementation-plan.md：设计决策与实测结论记录；Plans/multi-display-spike.md：多屏与多实例实测报告

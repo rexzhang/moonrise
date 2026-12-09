@@ -15,7 +15,10 @@ final class ConfigStoreTests: XCTestCase {
     private func freshDefaults() -> UserDefaults {
         let suiteName = "test-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suiteName)!
-        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        addTeardownBlock {
+            // 在 teardown 闭包内重建实例，避免把非 Sendable 的 UserDefaults 送进隔离闭包
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
         return defaults
     }
 

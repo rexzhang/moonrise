@@ -8,7 +8,9 @@ import CoreGraphics
 import ServiceManagement
 import MoonRiseCore
 
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable {
+    // 线程模型为既有设计：状态在 main 写、后台 runBusy 队列执行核心动作；
+    // Swift 6 下以 @unchecked Sendable 声明人工保证（并发面待后续改造收口）。
     // MARK: - 状态
 
     enum Phase: Equatable {
@@ -263,7 +265,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runBusy(_ work: @escaping () -> Void, completion: (() -> Void)? = nil) {
+    private func runBusy(_ work: @escaping @Sendable () -> Void, completion: MainActorCompletion? = nil) {
         guard !busy else { return }
         busy = true
         DispatchQueue.main.async { PanelModel.shared.busy = true }
@@ -272,7 +274,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 self.busy = false
                 self.writeState()
-                completion?()
+                // 已在主队列，直接以主 actor 隔离调用（completion 的既有约定即主线程回调）
+                MainActor.assumeIsolated {
+                    completion?()
+                }
             }
         }
     }
@@ -285,7 +290,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func resyncAll(handler: @escaping () -> Void) {
+    private func resyncAll(handler: @escaping MainActorCompletion) {
         runBusy({
             self.reconcileNow()
         }, completion: handler)
@@ -408,7 +413,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func restartAllInstances(handler: @escaping () -> Void) {
+    private func restartAllInstances(handler: @escaping MainActorCompletion) {
         runBusy({
             // registry 实际持有的实例串行重启（不按当前配置过滤）
             for manager in self.registry?.allManagers() ?? [] {
@@ -425,7 +430,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     /// 诊断页数据源：主线程快照 → 后台跑检查 → 主线程回调（设置窗口「切入即检查」）。
-    private func runDiagnostics(completion: @escaping ([DiagnosticsModel.CheckSection]) -> Void) {
+    private func runDiagnostics(completion: @escaping @MainActor ([DiagnosticsModel.CheckSection]) -> Void) {
         let context = DiagnosticsModel.Context(
             screens: screenSummaries().map { summary in
                 DiagnosticsModel.ScreenDiagnostics(
@@ -440,7 +445,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             })
         DispatchQueue.global(qos: .userInitiated).async {
             let sections = DiagnosticsModel.runChecks(context: context)
-            DispatchQueue.main.async { completion(sections) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(sections)
+                }
+            }
         }
     }
 
@@ -603,6 +612,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func applySlotEdit(_ newDisplay: DisplayConfig, reportError: @escaping (String?) -> Void) {
+        // 结果回调契约即后台线程调用（视图侧已自行切回主线程），显式声明跨线程传递。
+        let report = BackgroundResultReporter(reportError)
         runBusy {
             do {
                 try ScreenChangeValidator.validate(newDisplay, others: self.config.displays)
@@ -613,7 +624,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     config.displays[idx] = newDisplay
                 }
                 guard let before else {
-                    reportError("屏幕不存在")
+                    report("屏幕不存在")
                     return
                 }
                 if before.enabled != newDisplay.enabled {
@@ -622,16 +633,18 @@ final class AppController: NSObject, NSApplicationDelegate {
                     try self.orchestrator?.rebuild(newDisplay)
                 }
                 // 停用屏：只写配置，启用时按新规格生效
-                reportError(nil)   // 成功：关窗（与添加模式一致）
+                report(nil)   // 成功：关窗（与添加模式一致）
             } catch {
                 Log.error("应用修改失败：\(error.localizedDescription)")
-                reportError(error.localizedDescription)
+                report(error.localizedDescription)
             }
         }
     }
 
     /// 添加屏幕（W2 添加模式应用）：校验 → 分配编号/命名/端口 → 建屏起实例。
     private func addScreen(_ candidate: DisplayConfig, reportError: @escaping (String?) -> Void) {
+        // 结果回调契约即后台线程调用（视图侧已自行切回主线程），显式声明跨线程传递。
+        let report = BackgroundResultReporter(reportError)
         runBusy {
             do {
                 Log.info("添加屏幕：开始应用（\(candidate.width)×\(candidate.height)）")
@@ -651,10 +664,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
                 try orchestrator.create(display)
                 Log.info("新增屏幕：\(display.name) \(display.width)x\(display.height) 端口 \(port)")
-                reportError(nil)   // 成功：关闭添加窗口
+                report(nil)   // 成功：关闭添加窗口
             } catch {
                 Log.error("新增屏幕失败：\(error.localizedDescription)")
-                reportError(error.localizedDescription)
+                report(error.localizedDescription)
             }
         }
     }
@@ -840,4 +853,18 @@ final class AppController: NSObject, NSApplicationDelegate {
         return Array(ids.prefix(Int(count)))
     }
 
+}
+
+/// 后台结果回调包装：applyEdit / applyAdd 的结果回调按契约就在 runBusy 的后台队列调用
+/// （视图侧已自行切回主线程）；Swift 6 无法从闭包类型上得知该约定，故在此显式收口。
+private struct BackgroundResultReporter: @unchecked Sendable {
+    private let reportError: (String?) -> Void
+
+    init(_ reportError: @escaping (String?) -> Void) {
+        self.reportError = reportError
+    }
+
+    func callAsFunction(_ message: String?) {
+        reportError(message)
+    }
 }

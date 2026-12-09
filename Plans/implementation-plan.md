@@ -34,7 +34,7 @@
 ## 项目结构
 
 ````text
-Package.swift            # swift-tools 5.9, [.macOS(.v13)]，无外部依赖
+Package.swift            # swift-tools 6.0, [.macOS(.v14)]，无外部依赖
 README.md                # 中文指南
 AGENTS.md / CLAUDE.md    # 代理规则（单一事实源 + 指针）
 Plans/implementation-plan.md
