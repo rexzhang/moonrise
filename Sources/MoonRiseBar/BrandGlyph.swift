@@ -66,7 +66,6 @@ extension BrandGlyph {
     /// 菜单项圆点图标（四态彩色；isTemplate 关闭保持颜色——旧 NSMenu 同款渲染）。
     static func dot(for state: ScreenState) -> NSImage {
         let image = NSImage(size: NSSize(width: 9, height: 9), flipped: false) { _ in
-            NSGraphicsContext.current?.cgContext
             let color: NSColor
             let filled: Bool
             switch state {

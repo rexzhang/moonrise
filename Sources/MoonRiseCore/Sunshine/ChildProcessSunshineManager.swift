@@ -194,7 +194,7 @@ public final class ChildProcessSunshineManager: SunshineManaging, @unchecked Sen
         }
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let handle = try? FileHandle(forWritingTo: logURL) {
-            try? handle.seekToEnd()
+            _ = try? handle.seekToEnd()
             p.standardOutput = handle
             p.standardError = handle
         }

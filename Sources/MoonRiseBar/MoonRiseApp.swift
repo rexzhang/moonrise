@@ -122,20 +122,17 @@ struct EditWindowRootView: View {
                 streaming: model.summary(for: display.id)?.state == .streaming,
                 others: model.displays.filter { $0.id != display.id },
                 onApply: { candidate, reportError in
-                    // applyEdit 的结果回调在 runBusy 后台线程触发——切回主线程再碰视图状态
                     model.callbacks.applyEdit?(candidate) { errorMessage in
-                        DispatchQueue.main.async {
-                            if let errorMessage {
-                                reportError(errorMessage)
-                            } else {
-                                dismiss()
-                            }
+                        if let errorMessage {
+                            reportError(errorMessage)
+                        } else {
+                            dismiss()
                         }
                     }
                 },
                 onClose: { dismiss() })
                 .navigationTitle("修改屏幕 — \(display.name)")
-                .onChange(of: model.displays.map(\.id)) { ids in
+                .onChange(of: model.displays.map(\.id)) { _, ids in
                     // 屏幕被删除：编辑窗口随之关闭（原 closeEdit 语义）
                     if !ids.contains(slotID) { dismiss() }
                 }
@@ -206,12 +203,10 @@ struct AddWindowRootView: View {
             others: model.displays,
             onApply: { candidate, reportError in
                 model.callbacks.applyAdd?(candidate) { errorMessage in
-                    DispatchQueue.main.async {
-                        if let errorMessage {
-                            reportError(errorMessage)
-                        } else {
-                            dismiss()
-                        }
+                    if let errorMessage {
+                        reportError(errorMessage)
+                    } else {
+                        dismiss()
                     }
                 }
             },

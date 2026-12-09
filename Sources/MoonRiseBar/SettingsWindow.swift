@@ -52,9 +52,9 @@ struct ScreenCallbacks {
     var openWebUI: ((Int) -> Void)?
     var deleteSlot: ((DisplayConfig) -> Void)?
     /// 应用修改（结果回调：非 nil = 失败原因就地报错；nil = 成功，窗口自行关闭）。
-    var applyEdit: ((DisplayConfig, @escaping (String?) -> Void) -> Void)?
+    var applyEdit: ((DisplayConfig, @escaping @MainActor (String?) -> Void) -> Void)?
     /// 应用添加（结果回调语义同上；编号/命名/端口由 AppController 分配）。
-    var applyAdd: ((DisplayConfig, @escaping (String?) -> Void) -> Void)?
+    var applyAdd: ((DisplayConfig, @escaping @MainActor (String?) -> Void) -> Void)?
     var setKeepHostScaling: ((Bool) -> Void)?
     var setDisableAudioStreaming: ((Bool) -> Void)?
     var setLoginItem: ((Bool) -> Void)?
@@ -108,7 +108,7 @@ final class SettingsModel: ObservableObject {
     private var permissionPollTask: Task<Void, Never>?
     /// 当前页实测内容高度（页面直报；preference 不穿透 TabView，根视图据此定窗口高）。
     @Published var pageContentHeight: CGFloat = 0
-    // MARK: Sunshine 页状态（refreshScreenModel / acquire 流程驱动）
+    // MARK: Sunshine 页状态（writeState / acquire 流程驱动）
     @Published var sunshineReady = true
     @Published var sunshineInstalledVersion: String?
     /// Picker 选择（会话内状态）：进页/检查更新时锚定实际安装版本，

@@ -18,7 +18,7 @@ struct ScreenEditView: View {
     let streaming: Bool
     let others: [DisplayConfig]
     /// 应用回调：第二参为就地报错（非 nil = 失败，窗口保持）。
-    let onApply: (DisplayConfig, @escaping (String?) -> Void) -> Void
+    let onApply: (DisplayConfig, @escaping @MainActor (String?) -> Void) -> Void
     let onClose: () -> Void
 
     @State private var name: String
@@ -35,7 +35,7 @@ struct ScreenEditView: View {
     private let initialName: String
 
     init(mode: ScreenEditMode, streaming: Bool, others: [DisplayConfig],
-         onApply: @escaping (DisplayConfig, @escaping (String?) -> Void) -> Void,
+         onApply: @escaping (DisplayConfig, @escaping @MainActor (String?) -> Void) -> Void,
          onClose: @escaping () -> Void) {
         self.mode = mode
         self.streaming = streaming

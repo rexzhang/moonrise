@@ -296,11 +296,11 @@ public final class ManagedSunshineStore: Sendable {
             }
             let stagedBundle = staging.appendingPathComponent("Sunshine.app")
             try FileManager.default.copyItem(at: source, to: stagedBundle)
-            try? runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
+            _ = try? runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
             try? FileManager.default.removeItem(at: mountPoint)
             return stagedBundle
         } catch {
-            try? runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
+            _ = try? runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
             try? FileManager.default.removeItem(at: mountPoint)
             throw error
         }

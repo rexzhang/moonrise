@@ -1,6 +1,6 @@
-// AppController.swift — App 主体：生命周期壳 + 多屏编排接线 + 守护。
+// AppController.swift — App 主体：主 actor 生命周期壳 + 引擎编排接线 + 守护。
 // 菜单栏由 SwiftUI MenuBarExtra 承载（MenuBarPanelView），本类只暴露可观察状态；
-// 全部管理操作收敛于设置窗口（SettingsCoordinator）。
+// 全部管理操作收敛于设置窗口（SettingsCoordinator），阻塞操作交给 DisplayEngine。
 
 import AppKit
 import Combine
@@ -8,9 +8,8 @@ import CoreGraphics
 import ServiceManagement
 import MoonRiseCore
 
-final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable {
-    // 线程模型为既有设计：状态在 main 写、后台 runBusy 队列执行核心动作；
-    // Swift 6 下以 @unchecked Sendable 声明人工保证（并发面待后续改造收口）。
+@MainActor
+final class AppController: NSObject, NSApplicationDelegate {
     // MARK: - 状态
 
     enum Phase: Equatable {
@@ -36,20 +35,19 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
         let instanceRunning: Bool
     }
 
-    private let store = ConfigStore()
-    /// 设置读取快照（写侧一律经 store.mutate）
-    private var config: AppConfig { store.config }
+    private let engine = DisplayEngine()
     private let sunshineStore = ManagedSunshineStore()
-    private var virtualController: VirtualDisplayController?
-    private var registry: SunshineInstanceRegistry?
-    private var orchestrator: DisplayOrchestrator?
 
-    // 真源状态（面板快照经 syncPanel 主线程推送到 PanelModel）
-    private var phase: Phase = .starting
     private var busy = false
     private var watchdog: Timer?
+    private var watchdogInFlight = false
     private var lastCapturePermission: Bool?
     private var restartedSunshineAfterGrant = false
+    private var latestSnapshot: EngineSnapshot?
+    private var reconfigUserData: Unmanaged<AppController>?
+    private var terminationInProgress = false
+    private var terminationReplied = false
+    private var terminationFallback: Task<Void, Never>?
 
     // MARK: - 生命周期
 
@@ -63,114 +61,113 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
         // SettingsLink 直接开窗不经过 showSettings：模型刷新挂窗口出现钩子
         SettingsCoordinator.shared.onSettingsShown = { [weak self] in
             self?.wireScreenCallbacks()
-            self?.refreshScreenModel()
+            Task { @MainActor in await self?.writeState() }
         }
-        syncPanel()
-
-        runBusy {
-            // Sunshine 就绪判定唯一来源：受管副本（ManagedSunshineStore.isReady）。
-            // 未获取 → 锁定态：不建屏/不启实例/不同步 conf，引导设置窗口 Sunshine 页。
-            guard ManagedSunshineStore.isReady() else {
-                self.phase = .locked
-                Log.info("Sunshine 未获取：进入锁定态，打开设置窗口 Sunshine 页")
-                Task { @MainActor in
-                    self.syncPanel()
-                    self.showSettings(page: .sunshine)
-                }
-                return
-            }
-            self.startRunning()
+        registerReconfigurationCallback()
+        Task { @MainActor in
+            await self.startEngine()
         }
     }
 
-    /// 就绪路径：建编排栈 → 权限引导 → 建屏起实例 → 看门狗。
-    /// 启动与「获取/更新 Sunshine 完成」共用（后台队列调用）。
-    private func startRunning() {
-        do {
-            let controller = try VirtualDisplayController()
-            let registry = SunshineInstanceRegistry(
-                sourceBinaryPath: Paths.managedSunshineExecutableURL.path)
-            let orchestrator = DisplayOrchestrator(
-                controller: controller,
-                registry: registry,
-                configProvider: { [weak self] in self?.store.config ?? AppConfig() },
-                liveDisplayIDs: { [weak self] in self?.liveIDs() ?? [] })
-            orchestrator.streamMonitor.onStreamingChanged = { [weak self] _, _ in
-                DispatchQueue.main.async {
-                    self?.writeState()
-                }
-            }
-            orchestrator.streamMonitor.start()
-            self.virtualController = controller
-            self.registry = registry
-            self.orchestrator = orchestrator
-
-            self.registerReconfigurationCallback()
-            // 权限引导：屏幕捕获或输入控制缺失时自动打开设置窗口「权限」页
-            self.lastCapturePermission = CapturePermission.granted
-            if !CapturePermission.granted || !CapturePermission.inputControlGranted {
-                Task { @MainActor in self.showSettings(page: .permission) }
-                Log.info("屏幕捕获/输入控制权限缺失：已打开设置窗口权限页")
-            }
-            if self.config.keepHostScaling {
-                HostDisplayModeKeeper.snapshot()   // Moon 建屏前记录 host 显示模式基线
-            }
-            orchestrator.reconcile()
-            if self.config.keepHostScaling {
-                HostDisplayModeKeeper.restoreAll() // 拓扑变化后恢复 host 缩放
-            }
-            self.phase = .running
-            self.cleanupOrphanInstanceDirectories()
-            self.startWatchdog()
-            // refreshMenu 触碰 NSMenu/NSStatusItem（窗口布局），必须主线程：
-            // realize 泵后台线程 run loop 时，排在其上的 AppKit 任务会被执行，
-            // 非主线程窗口布局触发 CoreAutoLayout 断言直接 abort（14:12 崩溃实测）。
-            DispatchQueue.main.async { self.syncPanel() }
-        } catch {
-            self.degrade(error: error)
+    /// 就绪路径：注册串流观察者 → 建栈 → 权限引导 → 看门狗。
+    @MainActor
+    private func startEngine() async {
+        await engine.setStreamingObserver { [weak self] _, _ in
+            Task { @MainActor in await self?.writeState() }
         }
+        await engine.start()
+        lastCapturePermission = CapturePermission.granted
+        await writeState()
+
+        let phase = latestSnapshot?.phase ?? .starting
+        switch phase {
+        case .locked:
+            Log.info("Sunshine 未获取：进入锁定态，打开设置窗口 Sunshine 页")
+            await showSettings(page: .sunshine)
+        default:
+            if !CapturePermission.granted || !CapturePermission.inputControlGranted {
+                Log.info("屏幕捕获/输入控制权限缺失：已打开设置窗口权限页")
+                await showSettings(page: .permission)
+            }
+        }
+        startWatchdogOnMain()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationReplied { return .terminateNow }
+        guard !terminationInProgress else { return .terminateLater }
+        terminationInProgress = true
+        terminationFallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            self?.replyToTermination()
+        }
+        let engine = self.engine
+        Task { @MainActor [weak self] in
+            await engine.shutdown()
+            self?.replyToTermination()
+        }
+        return .terminateLater
+    }
+
+    @MainActor
+    private func replyToTermination() {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        terminationFallback?.cancel()
+        terminationFallback = nil
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // 生命周期即进程：退出即销毁（可接受）。
-        orchestrator?.shutdown()
-        if config.keepHostScaling {
+        if latestSnapshot?.config.keepHostScaling ?? true {
             HostDisplayModeKeeper.restoreAll()   // Moon 销毁后恢复 host 缩放
         }
-        // registry 实际持有的实例逐个停（串行；不按当前配置过滤）
-        registry?.allManagers().forEach { try? $0.stop() }
+        watchdog?.invalidate()
+        watchdog = nil
         reconfigUserData?.release()
         reconfigUserData = nil
     }
 
-    // MARK: - 摘要
+    // MARK: - 快照与刷新
 
-    private func screenSummaries() -> [ScreenSummary] {
-        let live = Set(liveIDs())
-        return config.displays
+    /// 唯一刷新路径：一次引擎快照驱动面板、设置页与运行态落盘。
+    @MainActor
+    private func writeState() async {
+        let snapshot = await engine.snapshot()
+        latestSnapshot = snapshot
+        let summaries = screenSummaries(from: snapshot)
+        let panel = PanelModel.shared
+        panel.phase = Self.phase(from: snapshot.phase)
+        panel.summaries = summaries
+        panel.busy = busy
+
+        let model = SettingsCoordinator.shared.model
+        model.refresh(
+            displays: snapshot.config.displays,
+            summaries: summaries,
+            keepHostScaling: snapshot.config.keepHostScaling,
+            disableAudioStreaming: snapshot.config.sunshine.disableAudioStreaming,
+            loginItemEnabled: loginItemEnabled,
+            lanAddresses: Self.lanAddresses())
+        model.sunshineReady = ManagedSunshineStore.isReady()
+        model.sunshineInstalledVersion = ManagedSunshineStore.installedVersion()
+
+        await engine.persistState(snapshot)
+    }
+
+    private func screenSummaries(from snapshot: EngineSnapshot) -> [ScreenSummary] {
+        snapshot.config.displays
             .sorted { $0.slotNumber < $1.slotNumber }
             .map { display in
-                let realizedDisplay = orchestrator?.realized[display.id]
-                let displayID = realizedDisplay?.displayID
+                let displayID = snapshot.realized[display.id]?.displayID
+                let instance = snapshot.instanceStates[display.id]
                 let streaming = display.enabled
                     && displayID != nil
-                    && (orchestrator?.streamMonitor.isStreaming(slotID: display.id) ?? false)
-                let instanceRunning: Bool
-                let instanceStatus: String
-                if display.sunshinePort == nil {
-                    instanceStatus = "未分配端口"
-                    instanceRunning = false
-                } else if let manager = registry?.managerIfExists(for: display.id) {
-                    instanceStatus = manager.statusLine()
-                    instanceRunning = manager.isActive
-                } else {
-                    instanceStatus = "未创建"
-                    instanceRunning = false
-                }
+                    && (snapshot.streaming[display.id] ?? false)
                 let state = ScreenState.resolve(
                     enabled: display.enabled,
                     displayID: displayID,
-                    instanceRunning: instanceRunning,
+                    instanceRunning: instance?.running ?? false,
                     streaming: streaming)
                 return ScreenSummary(
                     slotID: display.id,
@@ -181,105 +178,70 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
                     enabled: display.enabled,
                     port: display.sunshinePort,
                     state: state,
-                    syncStatus: orchestrator?.syncStatus[display.id] ?? "",
-                    instanceStatus: instanceStatus,
-                    instanceRunning: instanceRunning)
+                    syncStatus: snapshot.syncStatus[display.id] ?? "",
+                    instanceStatus: instance?.statusLine ?? "未创建",
+                    instanceRunning: instance?.running ?? false)
             }
     }
 
-    /// 菜单面板整行点击：反转该屏启用（失败置面板内联错误）。
+    private static func phase(from phase: EngineSnapshot.Phase) -> Phase {
+        switch phase {
+        case .starting: return .starting
+        case .locked: return .locked
+        case .running: return .running
+        case .degraded(let message): return .degraded(message: message)
+        }
+    }
+
+    /// 菜单整行点击：引擎内完成读取、翻转与应用（失败置面板内联错误）。
     func toggleScreen(slotID: UUID) {
-        guard let display = config.displays.first(where: { $0.id == slotID }) else { return }
-        var updated = display
-        updated.enabled.toggle()
-        setEnabled(updated, fromMenu: true)
-    }
-
-    // MARK: - 核心动作（后台执行）
-
-    /// 全量收敛（diff；看门狗/回调/重新同步共用；逐槽失败已记入 syncStatus）
-    private func reconcileNow() {
-        guard orchestrator != nil else { return }
-        orchestrator?.reconcile()
-        phase = .running
-        writeState()
-    }
-
-    private func degrade(error: Error) {
-        Log.error("启动失败：\(error.localizedDescription)")
-        phase = .degraded(message: error.localizedDescription)
-        writeState()
-    }
-
-    private func writeState() {
-        syncPanel()
-        refreshScreenModel()
-        let summaries = screenSummaries()
-        let screens = summaries.map { summary in
-            ScreenRuntimeState(
-                slotID: summary.slotID,
-                name: summary.name,
-                slotNumber: summary.slotNumber,
-                displayID: summary.displayID,
-                width: summary.spec.width,
-                height: summary.spec.height,
-                refreshRate: summary.spec.refreshRate,
-                hiDPI: summary.spec.hiDPI,
-                enabled: summary.enabled,
-                streaming: summary.state == .streaming,
-                sunshinePort: summary.port,
-                syncStatus: summary.syncStatus)
+        let name = latestSnapshot?.config.displays.first(where: { $0.id == slotID })?.name
+        Task {
+            let result = await runBusy { engine in
+                try await engine.toggle(slotID: slotID)
+            }
+            if let result, case .failure(let error) = result {
+                Log.error("启用/停用失败：\(error.message)")
+                let prefix = name.map { "切换「\($0)」失败" } ?? "切换屏幕失败"
+                setPanelError("\(prefix)：\(error.message)")
+            }
         }
-        let state: AppState
-        if case .degraded(let message) = phase {
-            state = AppState(screens: screens, lastError: message)
-        } else {
-            state = AppState(screens: screens)
-        }
-        state.write()
     }
 
-    /// 菜单面板快照刷新：真源状态主线程推送到 PanelModel（驱动 MenuBarExtra 重渲染）。
-    private func syncPanel() {
-        let currentPhase = phase
-        let snapshots = screenSummaries()
-        let currentBusy = busy
-        Task { @MainActor in
-            let panel = PanelModel.shared
-            panel.phase = currentPhase
-            panel.summaries = snapshots
-            panel.busy = currentBusy
+    // MARK: - 核心动作
+
+    /// 统一忙态入口：主 actor 互斥；阻塞工作由引擎 actor 执行，结束后刷新状态再回调。
+    @MainActor
+    private func runBusy<T: Sendable>(
+        _ work: @escaping @Sendable (DisplayEngine) async throws -> T
+    ) async -> Result<T, EngineError>? {
+        guard !busy else { return nil }   // 忙态静默忽略（与既有交互一致）
+        busy = true
+        PanelModel.shared.busy = true
+        let engine = self.engine
+        let result: Result<T, EngineError>
+        do {
+            result = .success(try await work(engine))
+        } catch let error as EngineError {
+            result = .failure(error)
+        } catch {
+            result = .failure(EngineError(error.localizedDescription))
         }
+        await writeState()
+        busy = false
+        PanelModel.shared.busy = false
+        return result
     }
 
     /// 菜单整行切换失败的错误弹框（标准菜单无内联呈现，恢复旧款 NSAlert）。
     private func setPanelError(_ message: String) {
-        DispatchQueue.main.async {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "切换屏幕失败"
-            alert.informativeText = message
-            alert.addButton(withTitle: "好")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
-    }
-
-    private func runBusy(_ work: @escaping @Sendable () -> Void, completion: MainActorCompletion? = nil) {
-        guard !busy else { return }
-        busy = true
-        DispatchQueue.main.async { PanelModel.shared.busy = true }
-        DispatchQueue.global(qos: .userInitiated).async {
-            work()
-            DispatchQueue.main.async {
-                self.busy = false
-                self.writeState()
-                // 已在主队列，直接以主 actor 隔离调用（completion 的既有约定即主线程回调）
-                MainActor.assumeIsolated {
-                    completion?()
-                }
-            }
-        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "切换屏幕失败"
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     /// 登录项注册状态（通用页开关初值）。
@@ -291,66 +253,141 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
     }
 
     private func resyncAll(handler: @escaping MainActorCompletion) {
-        runBusy({
-            self.reconcileNow()
-        }, completion: handler)
+        Task {
+            _ = await runBusy { engine in await engine.reconcile() }
+            handler()
+        }
+    }
+
+    private func restartAllInstances(handler: @escaping MainActorCompletion) {
+        Task {
+            _ = await runBusy { engine in await engine.restartAll() }
+            handler()
+        }
+    }
+
+    private func restartSlot(slotID: UUID) {
+        Task {
+            _ = await runBusy { engine in await engine.restart(slotID: slotID) }
+        }
+    }
+
+    private func setEnabled(_ display: DisplayConfig, fromMenu: Bool = false) {
+        Task {
+            let result = await runBusy { engine in
+                try await engine.setEnabled(display)
+            }
+            if let result, case .failure(let error) = result {
+                Log.error("启用/停用失败：\(error.message)")
+                if fromMenu {
+                    setPanelError("切换「\(display.name)」失败：\(error.message)")
+                } else {
+                    SettingsCoordinator.shared.model.reportError(display.id, error.message)
+                }
+            }
+        }
+    }
+
+    private func deleteSlot(_ display: DisplayConfig) {
+        Task {
+            let result = await runBusy { engine in
+                try await engine.delete(display)
+            }
+            if let result, case .failure(let error) = result {
+                Log.error("删除失败：\(error.message)")
+                SettingsCoordinator.shared.model.reportError(display.id, error.message)
+            }
+        }
+    }
+
+    private func applySlotEdit(_ newDisplay: DisplayConfig, report: @escaping @MainActor (String?) -> Void) {
+        Task {
+            let result = await runBusy { engine in
+                try await engine.applyEdit(newDisplay)
+            }
+            if let result {
+                switch result {
+                case .success:
+                    report(nil)   // 成功：关窗（与添加模式一致）
+                case .failure(let error):
+                    Log.error("应用修改失败：\(error.message)")
+                    report(error.message)
+                }
+            }
+        }
+    }
+
+    /// 添加屏幕：校验 → 分配编号/端口 → 建屏起实例（引擎内完成）。
+    private func addScreen(_ candidate: DisplayConfig, report: @escaping @MainActor (String?) -> Void) {
+        Task {
+            let result = await runBusy { engine in
+                try await engine.addScreen(candidate)
+            }
+            if let result {
+                switch result {
+                case .success:
+                    report(nil)   // 成功：关闭添加窗口
+                case .failure(let error):
+                    Log.error("新增屏幕失败：\(error.message)")
+                    report(error.message)
+                }
+            }
+        }
+    }
+
+    /// 禁用音频串流（设置通用页）：引擎内判断值变并收敛（精确到实例）。
+    private func toggleAudioStreaming(disabled: Bool) {
+        Task {
+            _ = await runBusy { engine in await engine.setAudioStreamingDisabled(disabled) }
+        }
     }
 
     // MARK: - Sunshine 受管获取
 
     /// 获取/更新受管 Sunshine：下载 → 验签 → 停运行栈 → 原子换装 → 重建就绪栈。
-    /// tag = nil 跟随最新；force=true（重新获取）语义相同（同 tag 重下）。
     @MainActor
     private func acquireSunshine() {
         let model = SettingsCoordinator.shared.model
         guard model.acquirePhase == nil else { return }
         model.sunshineMessage = nil
         let tag = model.selectedVersion.isEmpty ? nil : model.selectedVersion
+        let sunshineStore = self.sunshineStore
+        let engine = self.engine
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
-                let staged = try await self.sunshineStore.acquire(tag: tag) { phase, done, total in
+                let staged = try await sunshineStore.acquire(tag: tag) { phase, done, total in
                     Task { @MainActor in
                         model.acquirePhase = phase
                         model.acquireDone = done
                         model.acquireTotal = total
                     }
                 }
-                self.stopRunningStack()
-                Task { @MainActor in model.acquirePhase = .swapping }
-                try self.sunshineStore.swapIn(stagedBundle: staged)
+                await engine.shutdown()
+                await MainActor.run {
+                    self.watchdog?.invalidate()
+                    self.watchdog = nil
+                    self.latestSnapshot = nil
+                    model.acquirePhase = .swapping
+                }
+                try sunshineStore.swapIn(stagedBundle: staged)
                 UserDefaults.standard.set(true, forKey: "sunshine.migrationDone")
-                self.startRunning()
-                Task { @MainActor in
+                await engine.start()
+                await self.writeState()
+                await MainActor.run {
+                    self.startWatchdogOnMain()
                     model.acquirePhase = nil
                     model.selectedVersion = ManagedSunshineStore.installedVersion().map { "v" + $0 } ?? model.selectedVersion
                     model.sunshineMessage = "已就绪" + (ManagedSunshineStore.installedVersion().map { " v\($0)" } ?? "")
-                    self.refreshScreenModel()
                 }
             } catch {
-                Task { @MainActor in
+                await self.writeState()
+                await MainActor.run {
                     model.acquirePhase = nil
                     model.sunshineMessage = "获取失败：\(error.localizedDescription)"
-                    self.refreshScreenModel()
                 }
             }
         }
-    }
-
-    /// 换装前停机：销屏 + 串行停 registry 持有的全部实例 + 清编排栈（回锁定态直至新副本就绪）。
-    /// 不以全局 phase 为门——换装可能在部分启动的中间态进入。
-    private func stopRunningStack() {
-        orchestrator?.shutdown()
-        registry?.allManagers().forEach { try? $0.stop() }
-        DispatchQueue.main.async {
-            self.watchdog?.invalidate()
-            self.watchdog = nil
-            self.syncPanel()
-        }
-        virtualController = nil
-        registry = nil
-        orchestrator = nil
-        phase = .locked
     }
 
     /// 检查更新（手动）：releases/latest 与已装版本比较。
@@ -359,11 +396,11 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
         let model = SettingsCoordinator.shared.model
         model.sunshineMessage = nil
         loadSunshineReleases()   // 检查更新 = 刷新版本清单 + 重锚当前版本显示
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+        let sunshineStore = self.sunshineStore
+        Task.detached(priority: .userInitiated) {
             do {
-                let latest = try await self.sunshineStore.fetchLatest()
-                Task { @MainActor in
+                let latest = try await sunshineStore.fetchLatest()
+                await MainActor.run {
                     model.latestKnown = latest
                     let installedTag = ManagedSunshineStore.installedVersion().map { "v" + $0 }
                     switch (ManagedSunshineStore.isReady(), installedTag) {
@@ -378,7 +415,7 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
                     }
                 }
             } catch {
-                Task { @MainActor in
+                await MainActor.run {
                     model.sunshineMessage = "检查更新失败：" + error.localizedDescription
                 }
             }
@@ -389,12 +426,12 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
     @MainActor
     private func loadSunshineReleases() {
         let model = SettingsCoordinator.shared.model
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+        let sunshineStore = self.sunshineStore
+        Task.detached(priority: .userInitiated) {
             do {
-                let releases = try await self.sunshineStore.fetchReleases(limit: 20)
+                let releases = try await sunshineStore.fetchReleases(limit: 20)
                 let supported = releases.filter { $0.isSupported && $0.downloadURL != nil }
-                Task { @MainActor in
+                await MainActor.run {
                     model.releases = releases
                     // 「当前版本」锚定实际安装版本（重启后显示仍正确）；
                     // 未安装或安装版不在清单时，选最新受支持 tag 作安装目标
@@ -406,50 +443,38 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
                     }
                 }
             } catch {
-                Task { @MainActor in
+                await MainActor.run {
                     model.sunshineMessage = "版本列表加载失败：" + error.localizedDescription
                 }
             }
         }
     }
 
-    private func restartAllInstances(handler: @escaping MainActorCompletion) {
-        runBusy({
-            // registry 实际持有的实例串行重启（不按当前配置过滤）
-            for manager in self.registry?.allManagers() ?? [] {
-                try? manager.restart()
-            }
-        }, completion: handler)
-    }
+    // MARK: - 诊断与登录项
 
-    /// 禁用音频串流（设置通用页）：值变才重启受影响实例（精确到实例）。
-    private func toggleAudioStreaming(disabled: Bool) {
-        guard config.sunshine.disableAudioStreaming != disabled else { return }
-        store.mutate { $0.sunshine.disableAudioStreaming = disabled }
-        resyncAll(handler: {})
-    }
-
-    /// 诊断页数据源：主线程快照 → 后台跑检查 → 主线程回调（设置窗口「切入即检查」）。
+    /// 诊断页数据源：取快照构建上下文 → 后台跑检查 → 主 actor 回调。
     private func runDiagnostics(completion: @escaping @MainActor ([DiagnosticsModel.CheckSection]) -> Void) {
-        let context = DiagnosticsModel.Context(
-            screens: screenSummaries().map { summary in
-                DiagnosticsModel.ScreenDiagnostics(
-                    name: summary.name,
-                    slotID: summary.slotID,
-                    displayID: summary.displayID,
-                    isLive: summary.displayID.map { liveIDs().contains($0) } ?? false,
-                    spec: summary.spec,
-                    port: summary.port,
-                    enabled: summary.enabled,
-                    syncStatus: summary.syncStatus)
-            })
-        DispatchQueue.global(qos: .userInitiated).async {
-            let sections = DiagnosticsModel.runChecks(context: context)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    completion(sections)
-                }
-            }
+        Task {
+            let snapshot = await engine.snapshot()
+            let context = DiagnosticsModel.Context(
+                screens: snapshot.config.displays
+                    .sorted { $0.slotNumber < $1.slotNumber }
+                    .map { display in
+                    let displayID = snapshot.realized[display.id]?.displayID
+                    return DiagnosticsModel.ScreenDiagnostics(
+                        name: display.name,
+                        slotID: display.id,
+                        displayID: displayID,
+                        isLive: displayID.map { snapshot.activeDisplayIDs.contains($0) } ?? false,
+                        spec: display.spec,
+                        port: display.sunshinePort,
+                        enabled: display.enabled,
+                        syncStatus: snapshot.syncStatus[display.id] ?? "")
+                })
+            let sections = await Task.detached(priority: .userInitiated) {
+                DiagnosticsModel.runChecks(context: context)
+            }.value
+            completion(sections)
         }
     }
 
@@ -465,41 +490,18 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
             }
         } catch {
             let message = error.localizedDescription + "\n\n从 swift run 直接启动无法注册登录项；请先用 scripts/install-app.sh 安装为 App。"
-            Task { @MainActor in
-                SettingsCoordinator.shared.model.loginItemAlert = message
-            }
+            SettingsCoordinator.shared.model.loginItemAlert = message
         }
-        refreshScreenModel()
+        Task { await writeState() }
     }
 
     // MARK: - 扩展屏幕管理（SwiftUI 三窗：列表 / 修改 / 配对）
 
     @MainActor
-    private func showSettings(page: SettingsPage? = nil) {
+    private func showSettings(page: SettingsPage? = nil) async {
         wireScreenCallbacks()
-        refreshScreenModel()
+        await writeState()
         SettingsCoordinator.shared.showSettings(page: page)
-    }
-
-    private func refreshScreenModel() {
-        let displays = config.displays
-        let summaries = screenSummaries()
-        let keep = config.keepHostScaling
-        let audio = config.sunshine.disableAudioStreaming
-        let login = loginItemEnabled
-        let lan = Self.lanAddresses()
-        Task { @MainActor in
-            let model = SettingsCoordinator.shared.model
-            model.refresh(
-                displays: displays,
-                summaries: summaries,
-                keepHostScaling: keep,
-                disableAudioStreaming: audio,
-                loginItemEnabled: login,
-                lanAddresses: lan)
-            model.sunshineReady = ManagedSunshineStore.isReady()
-            model.sunshineInstalledVersion = ManagedSunshineStore.installedVersion()
-        }
     }
 
     @MainActor
@@ -515,13 +517,17 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
             },
             deleteSlot: { [weak self] display in self?.deleteSlot(display) },
             applyEdit: { [weak self] candidate, reportError in
-                self?.applySlotEdit(candidate, reportError: reportError)
+                self?.applySlotEdit(candidate, report: reportError)
             },
             applyAdd: { [weak self] candidate, reportError in
-                self?.addScreen(candidate, reportError: reportError)
+                self?.addScreen(candidate, report: reportError)
             },
             setKeepHostScaling: { [weak self] enabled in
-                self?.store.mutate { $0.keepHostScaling = enabled }
+                guard let self else { return }
+                Task {
+                    await self.engine.setKeepHostScaling(enabled)
+                    await self.writeState()
+                }
             },
             setDisableAudioStreaming: { [weak self] disabled in self?.toggleAudioStreaming(disabled: disabled) },
             setLoginItem: { [weak self] enabled in self?.setLoginItem(enabled) },
@@ -545,174 +551,29 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
             self?.runDiagnostics(completion: completion)
         }
         model.permissionProvider = { [weak self] in
-            guard let self else { return nil }
+            guard self != nil else { return nil }
             return PermissionStatusSnapshot(
                 captureGranted: CapturePermission.granted,
                 inputGranted: CapturePermission.inputControlGranted)
         }
     }
 
-    // MARK: - 逐屏动作（W1/W2 即时应用；失败就地报错在卡片/窗口，无弹窗）
+    // MARK: - 默认屏幕重置与工具
 
-    private func restartSlot(slotID: UUID) {
-        runBusy {
-            guard let manager = self.registry?.managerIfExists(for: slotID) else { return }
-            try? manager.restart()
-        }
-    }
-
-    private func setEnabled(_ display: DisplayConfig, fromMenu: Bool = false) {
-        runBusy {
-            do {
-                try ScreenChangeValidator.validate(display, others: self.config.displays)
-                guard self.config.displays.contains(where: { $0.id == display.id }) else { return }
-                self.store.mutate { config in
-                    guard let idx = config.displays.firstIndex(where: { $0.id == display.id }) else { return }
-                    config.displays[idx] = display
-                }
-                try self.orchestrator?.setEnabled(display)
-            } catch {
-                Log.error("启用/停用失败：\(error.localizedDescription)")
-                if fromMenu {
-                    self.setPanelError("切换「\(display.name)」失败：\(error.localizedDescription)")
-                } else {
-                    let message = error.localizedDescription
-                    Task { @MainActor in
-                        SettingsCoordinator.shared.model.reportError(display.id, message)
-                    }
-                }
-            }
-        }
-    }
-
-    private func deleteSlot(_ display: DisplayConfig) {
-        runBusy {
-            guard self.config.displays.count > 1 else {
-                let message = "至少保留一块屏幕：全部停用即可，最后一块不可删除"
-                Task { @MainActor in
-                    SettingsCoordinator.shared.model.reportError(display.id, message)
-                }
-                return
-            }
-            do {
-                try self.orchestrator?.remove(slotID: display.id)
-                self.store.mutate { config in
-                    config.displays.removeAll { $0.id == display.id }
-                }
-                try? FileManager.default.removeItem(at: InstanceConf.directory(for: display.id))
-                // 编辑窗口监听 displays 变化自动关闭（原 closeEdit 语义）
-            } catch {
-                Log.error("删除失败：\(error.localizedDescription)")
-                let message = error.localizedDescription
-                Task { @MainActor in
-                    SettingsCoordinator.shared.model.reportError(display.id, message)
-                }
-            }
-        }
-    }
-
-    private func applySlotEdit(_ newDisplay: DisplayConfig, reportError: @escaping (String?) -> Void) {
-        // 结果回调契约即后台线程调用（视图侧已自行切回主线程），显式声明跨线程传递。
-        let report = BackgroundResultReporter(reportError)
-        runBusy {
-            do {
-                try ScreenChangeValidator.validate(newDisplay, others: self.config.displays)
-                var before: DisplayConfig?
-                self.store.mutate { config in
-                    guard let idx = config.displays.firstIndex(where: { $0.id == newDisplay.id }) else { return }
-                    before = config.displays[idx]
-                    config.displays[idx] = newDisplay
-                }
-                guard let before else {
-                    report("屏幕不存在")
-                    return
-                }
-                if before.enabled != newDisplay.enabled {
-                    try self.orchestrator?.setEnabled(newDisplay)
-                } else if newDisplay.enabled {
-                    try self.orchestrator?.rebuild(newDisplay)
-                }
-                // 停用屏：只写配置，启用时按新规格生效
-                report(nil)   // 成功：关窗（与添加模式一致）
-            } catch {
-                Log.error("应用修改失败：\(error.localizedDescription)")
-                report(error.localizedDescription)
-            }
-        }
-    }
-
-    /// 添加屏幕（W2 添加模式应用）：校验 → 分配编号/命名/端口 → 建屏起实例。
-    private func addScreen(_ candidate: DisplayConfig, reportError: @escaping (String?) -> Void) {
-        // 结果回调契约即后台线程调用（视图侧已自行切回主线程），显式声明跨线程传递。
-        let report = BackgroundResultReporter(reportError)
-        runBusy {
-            do {
-                Log.info("添加屏幕：开始应用（\(candidate.width)×\(candidate.height)）")
-                try ScreenChangeValidator.validate(candidate, others: self.config.displays)
-                guard let orchestrator = self.orchestrator else { return }
-                var display = candidate
-                display.slotNumber = (self.config.displays.map(\.slotNumber).max() ?? 0) + 1
-                guard let port = self.allocateInstancePort() else {
-                    throw NSError(
-                        domain: "com.rexzhang.moonrise",
-                        code: 3,
-                        userInfo: [NSLocalizedDescriptionKey: "可用端口段已用尽，无法新增屏幕"])
-                }
-                display.sunshinePort = port
-                self.store.mutate { config in
-                    config.displays.append(display)
-                }
-                try orchestrator.create(display)
-                Log.info("新增屏幕：\(display.name) \(display.width)x\(display.height) 端口 \(port)")
-                report(nil)   // 成功：关闭添加窗口
-            } catch {
-                Log.error("新增屏幕失败：\(error.localizedDescription)")
-                report(error.localizedDescription)
-            }
-        }
-    }
-
-    /// 清理孤儿实例目录（配置中已不存在的槽位残留，历次配置变更/UUID 期遗留）。
-    private func cleanupOrphanInstanceDirectories() {
-        let root = Paths.sunshineInstancesDirectory
-        guard FileManager.default.fileExists(atPath: root.path) else { return }
-        let active = Set(config.displays.map { $0.id.uuidString })
-        for entry in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] where entry.hasSuffix(".uuid") || UUID(uuidString: entry) != nil {
-            if !active.contains(entry) {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent(entry))
-                Log.info("清理孤儿实例目录：\(entry)")
-            }
-        }
-    }
-
-    /// 自动命名：Moon N 跳过已用名的最小 N
-    static func nextAutoName(used: Set<String>) -> String {
-        var n = 1
-        while used.contains("Moon \(n)") {
-            n += 1
-        }
-        return "Moon \(n)"
-    }
-
-    /// 端口分配：步进 100 + 端口族探测（D3）；候选排除默认端口族重叠，族内任一端口被占则继续步进
-    private func allocateInstancePort() -> Int? {
-        InstanceConf.allocatePort(excluding: Set(config.displays.compactMap(\.sunshinePort)))
-    }
-
-    /// 重置用户默认 Sunshine 的屏幕选择（设置页 Sunshine 页入口；唯一触碰用户默认 conf 的路径）。
+    /// 重置用户默认 Sunshine 的屏幕选择（唯一触碰用户默认 conf 的路径）。
     @MainActor
     private func resetDefaultSunshineScreenSelection() {
         let model = SettingsCoordinator.shared.model
         guard !model.resetDefaultScreenBusy else { return }
         model.resetDefaultScreenBusy = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             let outcome: Result<DefaultSunshineReset.Outcome, Error>
             do {
                 outcome = .success(try DefaultSunshineReset.perform())
             } catch {
                 outcome = .failure(error)
             }
-            Task { @MainActor in
+            await MainActor.run {
                 model.resetDefaultScreenBusy = false
                 switch outcome {
                 case .success(.changed):
@@ -726,6 +587,15 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
                 }
             }
         }
+    }
+
+    /// 自动命名：Moon N 跳过已用名的最小 N
+    static func nextAutoName(used: Set<String>) -> String {
+        var n = 1
+        while used.contains("Moon \(n)") {
+            n += 1
+        }
+        return "Moon \(n)"
     }
 
     /// 全部有效 IPv4 地址（回环除外；物理网卡 en* 优先排序，去重保序）。
@@ -742,7 +612,7 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
             if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: host)
+                    let ip = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
                     if ip != "127.0.0.1", !seen.contains(ip) {
                         seen.insert(ip)
                         if String(cString: ifa.ifa_name).hasPrefix("en") {
@@ -767,104 +637,63 @@ final class AppController: NSObject, NSApplicationDelegate, @unchecked Sendable 
 
     // MARK: - 显示器重配置回调 + 看门狗
 
-    private var reconfigUserData: Unmanaged<AppController>?
-
     private func registerReconfigurationCallback() {
+        guard reconfigUserData == nil else { return }
         let userData = Unmanaged.passRetained(self)
         reconfigUserData = userData
         CGDisplayRegisterReconfigurationCallback(
             { _, flags, userInfo in
                 guard let userInfo else { return }
                 let controller = Unmanaged<AppController>.fromOpaque(userInfo).takeUnretainedValue()
-                if flags.contains(.removeFlag) || flags.contains(.disabledFlag) {
-                    // 差异收敛自然定位丢失槽位并只重建该槽（D10：停用屏不复活）
-                    controller.reconcileExternally()
-                }
-                // 拓扑落定即恢复 host 缩放（低 DPI 闪烁窗口 ~0.5s → ~50ms）
-                if flags.contains(.addFlag) || flags.contains(.enabledFlag)
-                    || flags.contains(.removeFlag) || flags.contains(.setMainFlag)
-                    || flags.contains(.movedFlag) {
-                    controller.scheduleHostScalingRestore()
+                Task { @MainActor in
+                    controller.handleReconfiguration(flags)
                 }
             },
             userData.toOpaque())
     }
 
-    private var hostScalingRestorePending = false
-
-    /// 拓扑落定后调度一次 host 缩放恢复（去抖合并；keepHostScaling 门控）
-    fileprivate func scheduleHostScalingRestore() {
-        guard config.keepHostScaling, !hostScalingRestorePending else { return }
-        hostScalingRestorePending = true
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self, self.hostScalingRestorePending else { return }
-            HostDisplayModeKeeper.restoreAll()
-            self.hostScalingRestorePending = false
+    @MainActor
+    private func handleReconfiguration(_ flags: CGDisplayChangeSummaryFlags) {
+        if flags.contains(.removeFlag) || flags.contains(.disabledFlag) {
+            // 差异收敛自然定位丢失槽位并只重建该槽（D10：停用屏不复活）
+            guard !busy, latestSnapshot?.phase == .running else { return }
+            Task {
+                _ = await runBusy { engine in await engine.reconcile() }
+            }
         }
-    }
-
-    /// 外部拓扑变化 → 差异收敛（丢失槽只重建该槽；停用屏不复活）
-    fileprivate func reconcileExternally() {
-        guard !busy, orchestrator != nil else { return }
-        runBusy {
-            self.reconcileNow()
-        }
-    }
-
-    private func startWatchdog() {
-        // 必须在主线程调度（runBusy 的后台闭包里调用时，Timer 会挂在永不运行的
-        // GCD 线程 run loop 上，永不触发——实测 state.json 停更的根因）。
-        DispatchQueue.main.async {
-            self.startWatchdogOnMain()
+        // 拓扑落定即恢复 host 缩放（低 DPI 闪烁窗口 ~0.5s → ~50ms）
+        if flags.contains(.addFlag) || flags.contains(.enabledFlag)
+            || flags.contains(.removeFlag) || flags.contains(.setMainFlag)
+            || flags.contains(.movedFlag) {
+            Task { await engine.topologyChanged() }
         }
     }
 
     private func startWatchdogOnMain() {
+        // 必须在主线程调度：Timer 挂在主 run loop 才会触发。
+        watchdog?.invalidate()
         watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            guard let self, !self.busy else { return }
-            // 逐槽存活 → 差异收敛只重建丢失槽；逐实例保活（停用屏不拉起）
-            self.runBusy {
-                self.reconcileNow()
-                for display in self.config.displays where display.enabled && display.sunshinePort != nil {
-                    if let manager = self.registry?.managerIfExists(for: display.id),
-                       manager.statusLine() == "未运行" {
-                        Log.info("看门狗：实例 \(display.name) 未运行，重新拉起")
-                        try? manager.start()
-                    }
+            MainActor.assumeIsolated {
+                guard let self, !self.busy, !self.watchdogInFlight else { return }
+                self.watchdogInFlight = true
+                Task { @MainActor in
+                    _ = await self.runBusy { engine in await engine.watchdogTick() }
+                    self.watchdogInFlight = false
+                    self.checkCapturePermissionGrant()
                 }
-                self.orchestrator?.streamMonitor.pollNow()   // 串流状态对账
-            }
-            // 屏幕捕获授权完成 → 重启全部运行中实例（启动期编码器探测需要权限）
-            let granted = CapturePermission.granted
-            if !self.restartedSunshineAfterGrant,
-               self.lastCapturePermission == false, granted {
-                self.restartedSunshineAfterGrant = true
-                self.lastCapturePermission = granted
-                Log.info("屏幕捕获权限已授予，重启全部实例重跑编码器探测")
-                self.restartAllInstances(handler: {})
             }
         }
     }
 
-    private func liveIDs() -> [CGDirectDisplayID] {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 64)
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
-        return Array(ids.prefix(Int(count)))
-    }
-
-}
-
-/// 后台结果回调包装：applyEdit / applyAdd 的结果回调按契约就在 runBusy 的后台队列调用
-/// （视图侧已自行切回主线程）；Swift 6 无法从闭包类型上得知该约定，故在此显式收口。
-private struct BackgroundResultReporter: @unchecked Sendable {
-    private let reportError: (String?) -> Void
-
-    init(_ reportError: @escaping (String?) -> Void) {
-        self.reportError = reportError
-    }
-
-    func callAsFunction(_ message: String?) {
-        reportError(message)
+    @MainActor
+    private func checkCapturePermissionGrant() {
+        // 屏幕捕获授权完成 → 重启全部运行中实例（启动期编码器探测需要权限）
+        let granted = CapturePermission.granted
+        if !restartedSunshineAfterGrant, lastCapturePermission == false, granted {
+            restartedSunshineAfterGrant = true
+            lastCapturePermission = granted
+            Log.info("屏幕捕获权限已授予，重启全部实例重跑编码器探测")
+            restartAllInstances(handler: {})
+        }
     }
 }

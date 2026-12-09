@@ -37,9 +37,9 @@ final class PairingModel: ObservableObject {
                 self.credentials = credentials
                 self.connection = connection
                 phase = .running
-                pollTask = Task { [weak self] in
+                pollTask = Task {
                     while !Task.isCancelled {
-                        await self?.poll()
+                        await self.poll()
                         try? await Task.sleep(for: .seconds(2))
                     }
                 }
