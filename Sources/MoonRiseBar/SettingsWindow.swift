@@ -1534,7 +1534,7 @@ struct AboutPageView: View {
                 Text("版本 \(Self.appVersion)（构建 \(Self.appBuild)）")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text("把另一台 Mac 变成 HiDPI 扩展屏的菜单栏应用")
+                Text("将任意支持 Moonlight 的设备变成 Mac 的扩展屏，包括但不限于 iPad/iPhone/Mac，支持 HiDPI")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

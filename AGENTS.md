@@ -8,7 +8,7 @@
 
 ## 项目一句话
 
-MoonRise：菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏（Moon 1…Moon N，多扩展屏），每屏绑定一个 MoonRise 托管的独立受管 Sunshine 实例（独立 conf/二进制副本/凭据/端口/子进程 HOME），联动 Moonlight 端把另一台 Mac 变成扩展屏；多台客户端可同时各连一块屏。生命周期即进程：App 在则屏在，退出即销毁并连带停止全部受管实例。用户默认 Sunshine（~/.config/sunshine/）不参与 MoonRise 任何流程，可由用户独立运行；MoonRise 对它的唯一写入 = 设置页用户确认后的「重置 Sunshine 的默认屏幕」（仅删 output_name）。Sunshine 来源唯一 = 受管目录（用户在设置窗口手动从 GitHub Releases 获取，ManagedSunshineStore 下载→验签→换装；未获取 = 锁定态，屏幕功能整体禁用）。屏幕捕获/辅助功能的 TCC 责任进程 = MoonRise.app，由自签代码签名证书（MoonRiseDev，scripts/make-cert.sh）保证授权跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效，这是权限反复丢失的根因，改分辨率/重建时不得回退到 ad-hoc。
+MoonRise：将任意支持 Moonlight 的设备变成 Mac 的扩展屏（包括但不限于 iPad/iPhone/Mac），支持 HiDPI。菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏（Moon 1…Moon N，多扩展屏），每屏绑定一个 MoonRise 托管的独立受管 Sunshine 实例（独立 conf/二进制副本/凭据/端口/子进程 HOME），联动 Moonlight 端把另一台 Mac 变成扩展屏；多台客户端可同时各连一块屏。生命周期即进程：App 在则屏在，退出即销毁并连带停止全部受管实例。用户默认 Sunshine（~/.config/sunshine/）不参与 MoonRise 任何流程，可由用户独立运行；MoonRise 对它的唯一写入 = 设置页用户确认后的「重置 Sunshine 的默认屏幕」（仅删 output_name）。Sunshine 来源唯一 = 受管目录（用户在设置窗口手动从 GitHub Releases 获取，ManagedSunshineStore 下载→验签→换装；未获取 = 锁定态，屏幕功能整体禁用）。屏幕捕获/辅助功能的 TCC 责任进程 = MoonRise.app，由自签代码签名证书（MoonRiseDev，scripts/make-cert.sh）保证授权跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效，这是权限反复丢失的根因，改分辨率/重建时不得回退到 ad-hoc。
 
 架构与私有 API 实测结论 → Plans/implementation-plan.md（动 VirtualDisplay 层或有私有 API 疑问时必读）；多屏与多实例实测结论 → Plans/multi-display-spike.md（动 Sunshine 集成层时必读）。
 

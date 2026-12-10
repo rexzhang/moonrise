@@ -8,7 +8,7 @@
 
 仓库：https://github.com/rexzhang/moonrise
 
-把另一台 Mac/iPad（Moon）变成 Mac（host）的扩展屏，充分利用 Moon 的 Retina 面板（1:1 像素映射）。
+将任意支持 Moonlight 的设备变成 Mac 的扩展屏，包括但不限于 iPad/iPhone/Mac，支持 HiDPI；接收端 Retina 面板 1:1 像素映射。
 
 MoonRise 是一款菜单栏应用：在 host 上创建 HiDPI 虚拟屏幕（默认 2560×1600@60，可逐屏自定义），每块屏绑定一个由 App 托管的独立 Sunshine 实例（独立 conf/端口/凭据，端口从 48089 起），自动捕获串流；Moon 端用 Moonlight 全屏显示，文字与原生同样锐利。App 在则屏在，退出即销毁全部虚拟屏并停止全部受管实例。你自己的 Sunshine（默认端口 47989）可继续独立运行，MoonRise 不托管它；需要时可在设置 → Sunshine 页手动扫描，逐进程确认后结束非受管 Sunshine 进程。
 

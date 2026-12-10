@@ -2,6 +2,8 @@
 
 > 本文件为完整参考手册（人类与 AI agent 深查）。使用 AI agent 辅助部署：agent 按 `docs/agent-deploy.md`（前提核查、六阶段流程、验证锚点与执行纪律）辅导完成。
 
+将任意支持 Moonlight 的设备变成 Mac 的扩展屏，包括但不限于 iPad/iPhone/Mac，支持 HiDPI。
+
 ## 系统要求
 
 - host（本机 Mac）：macOS 14+（实测 macOS 27），Apple Silicon / Intel；需 Xcode 命令行工具（swift build）
