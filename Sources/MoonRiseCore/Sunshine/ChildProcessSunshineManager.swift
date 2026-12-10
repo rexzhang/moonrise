@@ -165,6 +165,13 @@ public final class ChildProcessSunshineManager: SunshineManaging, @unchecked Sen
         }
     }
 
+    public var runningPID: Int32? {
+        queue.sync {
+            if case .running(let pid) = runState { return pid }
+            return nil
+        }
+    }
+
     // MARK: - 内部
 
     private func startLocked() throws {

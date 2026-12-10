@@ -59,6 +59,13 @@ struct MoonRiseApp: App {
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
+
+        Window("安装 Sunshine", id: MoonRiseScene.sunshineInstall) {
+            SunshineInstallWindowRootView()
+                .tint(Color.moonriseAccent)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
     }
 
     // MARK: - 菜单项（标准菜单）

@@ -29,10 +29,10 @@
 
 ## 进程类
 
-- 你自己的 Sunshine 与 MoonRise 共存：MoonRise 全部屏用自有受管实例（端口 48089 起步进 100），与默认端口的独立 Sunshine 不冲突；MoonRise 不会启动、重启或停止你自己的 Sunshine（退出 MoonRise 它也不受影响）。受管实例端口被你的 Sunshine 或其他程序占用时只报错留槽——释放占用后对该屏点「重启串流」，MoonRise 永不杀占用进程。
-- 客户端看到别的屏的内容（串屏）/ 频繁弹窗断连自动重连：Sunshine v2026.1112 之前的 AVFoundation 捕获路径在 macOS 27 下会错绑虚拟屏并间歇停滞（spike S8 实测）。支持的最低版本即 v2026.1112（ScreenCaptureKit 捕获）——在 设置 → Sunshine 页确认已装版本，低于最低版本时点「更新」。
-- 菜单栏显示「Sunshine 未就绪 — 点击设置」：受管副本缺失或损坏（唯一合法来源 = 设置 → Sunshine 页的「获取」）。获取前屏幕功能整体禁用；你自己的 Sunshine 配置与凭据不受影响。
-- 获取失败（网络 / 限流 / 验签）：Sunshine 页错误行点名原因——网络失败直接重试；GitHub 限流提示恢复时间后重试；「验签未通过」为拒绝落位的硬校验（签名身份或版本不符），重试同一资产仍失败请到上游 release 页确认资产完整性。
+- 你自己的 Sunshine 与 MoonRise 共存：MoonRise 全部屏用自有受管实例（端口 48089 起步进 100），与默认端口的独立 Sunshine 不冲突；MoonRise 不会启动、重启或停止你自己的 Sunshine（退出 MoonRise 它也不受影响）。受管实例端口被你的 Sunshine 或其他程序占用时只报错留槽——释放占用后对该屏点「重启串流」。若占用者是 Sunshine 进程（外部安装或上次运行遗留的受管实例），可在 设置 → Sunshine 页「非 MoonRise 管理的 Sunshine 进程」中手动扫描并逐进程确认结束；其他进程 MoonRise 不会终止。
+- 客户端看到别的屏的内容（串屏）/ 频繁弹窗断连自动重连：Sunshine v2026.1112 之前的 AVFoundation 捕获路径在 macOS 27 下会错绑虚拟屏并间歇停滞（spike S8 实测）。支持的最低版本即 v2026.1112（ScreenCaptureKit 捕获）——在 设置 → Sunshine 页确认已装版本，低于最低版本时点「检查」后「更新」。
+- 菜单栏显示「Sunshine 未就绪 — 点击设置」：受管副本缺失或损坏（唯一合法来源 = 设置 → Sunshine 页「检查」后「安装」）。安装前屏幕功能整体禁用；你自己的 Sunshine 配置与凭据不受影响。
+- 安装失败（网络 / 限流 / 验签）：安装窗口内错误行点名原因——网络失败直接重试；GitHub 限流提示恢复时间后重试；「验签未通过」为拒绝落位的硬校验（签名身份或版本不符），重试同一资产仍失败请到上游 release 页确认资产完整性。
 - MoonRise 退出后屏消失、Sunshine 停止：设计如此（生命周期即进程，含全部扩展屏实例）；重新打开即按上次开关状态恢复。
 - /Library/ColorSync/Profiles/Displays 里的 ICC 文件：每个虚拟屏身份一个，属主 root，属正常副作用，不要手删。
 

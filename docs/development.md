@@ -4,7 +4,7 @@
 
 ```bash
 swift build                   # 构建
-swift test                    # 单测（93 项：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）
+swift test                    # 单测（123 项：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）
 bash scripts/install-app.sh   # 签名并安装为 /Applications/MoonRise.app
 bash scripts/make-cert.sh --trust   # 一次性：生成自签代码签名证书（弹框点"始终信任"）
 ```
@@ -58,7 +58,7 @@ flowchart LR
         app -->|"实例 conf：output_name / port / 凭据 / file_apps"| inst
         s1 -->|"捕获 → 独立实例编码"| inst
         s2 --> inst
-        app -.->|"不托管：不启动/不清杀/不读写<br/>（确认后仅可重置 Sunshine 的默认屏幕）"| user
+        app -.->|"不托管：不启动/不读写<br/>（确认后可重置默认屏幕，或在 Sunshine 页逐进程结束非受管进程）"| user
     end
     inst -->|"H.264 · 端口族 48089 起步进 100"| c1["Moonlight 客户端 A…"]
     user -.->|"用户自管"| c2["Moonlight 客户端（可选）"]
@@ -80,7 +80,7 @@ flowchart LR
 - 音频不处理：全局「禁用音频串流」写全部实例 conf；host 本地照常出声。
 - Sunshine 来源与托管：来源唯一 = 受管目录（~/.config/moonrise/sunshine/Sunshine.app，ManagedSunshineStore 手动获取——官方 GitHub release、本机架构资产、验签 LizardByte TeamID F8XQ7XCN2R、原子换装；支持的最低版本 v2026.1112，其 ScreenCaptureKit 捕获修复了 macOS 27 的 AVFoundation 错绑与停滞，spike S8）。未获取 = 锁定态：不建屏/不启实例/不同步 conf，菜单与屏幕管理页引导设置窗口 Sunshine 页。全部实例均为子进程独占托管（退出连带停止，异常退避重启；子进程设逐槽 HOME 隔离 Sunshine 隐式写入）；托盘抑制走 conf 键 system_tray = disabled（上游原生，全实例生效）。
 - 设置存储：ConfigStore（@Observable，UserDefaults 单键 "appConfig" JSON blob）为全部设置的单一来源；所有修改经 store.mutate 收口（改 → 持久化 → 通知）；旧 config.json 首启自动导入并归档 .imported。state.json 是运行态事实不是设置，不经 ConfigStore。
-- 绝不触碰外部进程：MoonRise 只 stop 自己 spawn 的子进程；用户独立 Sunshine（哪怕 fork 出子进程）不被扫描、清杀或接管。端口族被占时报错留槽，释放后点「重启串流」重试。
+- 不触碰外部进程（单一例外）：MoonRise 只 stop 自己 spawn 的子进程；用户独立 Sunshine（哪怕 fork 出子进程）不主动扫描、不清杀、不接管。唯一例外 = Sunshine 页「非 MoonRise 管理的 Sunshine 进程」中用户逐进程确认的「结束」（SunshineProcessSweeper：先 SIGTERM、未退再 SIGKILL，强制前复核可执行路径；受管实例与自身进程不列出）。端口族被占时报错留槽，释放后点「重启串流」重试。
 - 串流状态：逐实例日志尾随（log_path 分流）识别会话开始/结束，菜单栏每屏一行显示开关图标与状态词（串流中 / 空闲 / 未启用 / 离线）；看门狗 30s 对账兜底。
 - 客户端发现：Moonlight 按 IP 去重，自动发现只认其一——全部屏以手动添加 IP:端口 为主路径（本机 IP 集中显示在设置屏幕管理页顶部，端口见屏幕卡片徽章）；逐实例 PIN 配对（共享 CA 不免配对，spike S2 实测）。
 

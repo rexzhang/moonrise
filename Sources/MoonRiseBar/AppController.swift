@@ -44,6 +44,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var lastCapturePermission: Bool?
     private var restartedSunshineAfterGrant = false
     private var latestSnapshot: EngineSnapshot?
+    /// 换装期间已关闭引擎（失败路径据此决定是否重建运行栈）。
+    private var engineStoppedForSwap = false
+    /// 检查更新时拉取的 release 条数。
+    private static let sunshineReleaseLimit = 20
     private var reconfigUserData: Unmanaged<AppController>?
     private var terminationInProgress = false
     private var terminationReplied = false
@@ -342,21 +346,63 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Sunshine 受管获取
+    // MARK: - Sunshine 受管安装
 
-    /// 获取/更新受管 Sunshine：下载 → 验签 → 停运行栈 → 原子换装 → 重建就绪栈。
+    /// 检查更新：拉取可用版本列表 → 与已装版本比对 → 写结果（设置页）。
     @MainActor
-    private func acquireSunshine() {
+    private func checkSunshineUpdates() {
         let model = SettingsCoordinator.shared.model
-        guard model.acquirePhase == nil else { return }
+        guard model.sunshineCheckEnabled else { return }
+        model.sunshineChecking = true
         model.sunshineMessage = nil
-        let tag = model.selectedVersion.isEmpty ? nil : model.selectedVersion
+        model.releases = []
+        model.sunshineUpdateStatus = nil
+        let sunshineStore = self.sunshineStore
+        Task.detached(priority: .userInitiated) {
+            let outcome: Result<[ManagedSunshineStore.Release], Error>
+            do {
+                outcome = .success(try await sunshineStore.fetchReleases(limit: Self.sunshineReleaseLimit))
+            } catch {
+                outcome = .failure(error)
+            }
+            await MainActor.run {
+                model.sunshineChecking = false
+                switch outcome {
+                case .failure(let error):
+                    model.sunshineMessage = "检查更新失败：" + error.localizedDescription
+                case .success(let releases):
+                    let installable = ManagedSunshineStore.installableReleases(in: releases)
+                    guard !installable.isEmpty else {
+                        model.sunshineMessage = "没有可用的受支持版本（最低 \(ManagedSunshineStore.minimumSupportedVersion)）"
+                        return
+                    }
+                    model.releases = installable
+                    if !installable.contains(where: { $0.tag == model.selectedVersion }) {
+                        model.selectedVersion = installable.first?.tag ?? ""
+                    }
+                    self.recomputeSunshineStatus()
+                }
+            }
+        }
+    }
+
+    /// 安装/更新受管 Sunshine：下载 → 验签 → 停运行栈 → 原子换装 → 重建就绪栈。
+    @MainActor
+    private func acquireSunshine(tag: String) {
+        let model = SettingsCoordinator.shared.model
+        guard model.sunshineCheckEnabled else { return }
+        model.acquirePhase = .fetching
+        model.acquireDone = 0
+        model.acquireTotal = 0
+        model.acquireMessage = nil
+        model.sunshineAcquireSucceeded = false
         let sunshineStore = self.sunshineStore
         let engine = self.engine
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            let acquireTag = tag.isEmpty ? nil : tag
             do {
-                let staged = try await sunshineStore.acquire(tag: tag) { phase, done, total in
+                let staged = try await sunshineStore.acquire(tag: acquireTag) { phase, done, total in
                     Task { @MainActor in
                         model.acquirePhase = phase
                         model.acquireDone = done
@@ -368,6 +414,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     self.watchdog?.invalidate()
                     self.watchdog = nil
                     self.latestSnapshot = nil
+                    self.engineStoppedForSwap = true
                     model.acquirePhase = .swapping
                 }
                 try sunshineStore.swapIn(stagedBundle: staged)
@@ -376,79 +423,121 @@ final class AppController: NSObject, NSApplicationDelegate {
                 await self.writeState()
                 await MainActor.run {
                     self.startWatchdogOnMain()
+                    self.engineStoppedForSwap = false
                     model.acquirePhase = nil
-                    model.selectedVersion = ManagedSunshineStore.installedVersion().map { "v" + $0 } ?? model.selectedVersion
-                    model.sunshineMessage = "已就绪" + (ManagedSunshineStore.installedVersion().map { " v\($0)" } ?? "")
+                    model.sunshineAcquireSucceeded = true
+                    model.acquireMessage = "已安装" + (ManagedSunshineStore.installedVersion().map { " v\($0)" } ?? "")
+                    self.recomputeSunshineStatus()
                 }
             } catch {
+                let message = error.localizedDescription
+                // 换装阶段失败时引擎已关闭：恢复运行栈，失败后可直接重试
+                let wasStopped = await MainActor.run { () -> Bool in
+                    let stopped = self.engineStoppedForSwap
+                    self.engineStoppedForSwap = false
+                    return stopped
+                }
+                if wasStopped {
+                    await engine.start()
+                    await MainActor.run { self.startWatchdogOnMain() }
+                }
                 await self.writeState()
                 await MainActor.run {
                     model.acquirePhase = nil
-                    model.sunshineMessage = "获取失败：\(error.localizedDescription)"
+                    model.acquireMessage = "安装失败：" + message
+                    self.recomputeSunshineStatus()
                 }
             }
         }
     }
 
-    /// 检查更新（手动）：releases/latest 与已装版本比较。
+    /// 按当前可用列表与受管副本状态重算检查结论与设置页文案。
     @MainActor
-    private func checkSunshineUpdates() {
+    private func recomputeSunshineStatus() {
         let model = SettingsCoordinator.shared.model
-        model.sunshineMessage = nil
-        loadSunshineReleases()   // 检查更新 = 刷新版本清单 + 重锚当前版本显示
-        let sunshineStore = self.sunshineStore
+        let installedTag = ManagedSunshineStore.isReady()
+            ? ManagedSunshineStore.installedVersion().map { "v" + $0 }
+            : nil
+        let status = ManagedSunshineStore.updateStatus(installedTag: installedTag, releases: model.releases)
+        model.sunshineUpdateStatus = status
+        model.sunshineMessage = Self.sunshineStatusMessage(status)
+    }
+
+    /// 检查结论 → 设置页结果文案。
+    private static func sunshineStatusMessage(_ status: ManagedSunshineStore.UpdateStatus?) -> String? {
+        switch status {
+        case .notInstalled(let latestTag):
+            return "最新版本 \(latestTag)，可安装"
+        case .updateAvailable(_, let latestTag):
+            return "有新版本 \(latestTag)"
+        case .upToDate(let installedTag, _):
+            return "已是最新版本 \(installedTag)"
+        case .installedAhead(let installedTag, let latestTag):
+            return "异常：已安装版本 \(installedTag) 晚于最新发布 \(latestTag)，可点「强制更新」重新安装或换到其他版本"
+        case .none:
+            return nil
+        }
+    }
+
+    // MARK: - 非受管 Sunshine 进程
+
+    /// 扫描非受管 Sunshine 进程（外部安装 + 上次运行遗留的受管实例孤儿）。
+    @MainActor
+    private func scanStraySunshine() {
+        let model = SettingsCoordinator.shared.model
+        guard model.strayScanState == .idle else { return }
+        model.strayScanState = .scanning
+        model.strayMessage = nil
+        let engine = self.engine
         Task.detached(priority: .userInitiated) {
-            do {
-                let latest = try await sunshineStore.fetchLatest()
-                await MainActor.run {
-                    model.latestKnown = latest
-                    let installedTag = ManagedSunshineStore.installedVersion().map { "v" + $0 }
-                    switch (ManagedSunshineStore.isReady(), installedTag) {
-                    case (true, .some(let installed)) where latest.tag == installed:
-                        model.sunshineMessage = "已是最新版本"
-                    case (true, .some(let installed)) where ManagedSunshineStore.isVersion(latest.tag, atLeast: installed):
-                        model.sunshineMessage = "有新版本 \(latest.tag)，点「更新」安装"
-                    case (true, .some(let installed)):
-                        model.sunshineMessage = "已装版本 \(installed) 晚于最新发布"
-                    default:
-                        model.sunshineMessage = "最新版本 \(latest.tag)，点「获取」安装"
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    model.sunshineMessage = "检查更新失败：" + error.localizedDescription
+            let managedPIDs = await engine.runningInstancePIDs()
+            let processes = SunshineProcessSweeper.scan(
+                managedRoot: Paths.sunshineInstancesDirectory.path,
+                runningManagedPIDs: managedPIDs)
+            await MainActor.run {
+                model.strayProcesses = processes
+                model.strayScanState = .idle
+                model.strayMessage = processes.isEmpty ? "未发现非受管 Sunshine 进程" : nil
+            }
+        }
+    }
+
+    /// 结束一个已确认的遗留/外部 Sunshine 进程（先 SIGTERM，未退再 SIGKILL）。
+    @MainActor
+    private func terminateStraySunshine(pid: Int32) {
+        let model = SettingsCoordinator.shared.model
+        guard model.strayScanState == .idle,
+              let process = model.strayProcesses.first(where: { $0.pid == pid }) else { return }
+        model.strayScanState = .terminating(pid)
+        model.strayMessage = nil
+        Task.detached(priority: .userInitiated) {
+            let outcome = SunshineProcessSweeper.terminate(
+                pid: pid, expectedPath: process.executablePath)
+            await MainActor.run {
+                model.strayScanState = .idle
+                switch outcome {
+                case .graceful:
+                    model.strayProcesses.removeAll { $0.pid == pid }
+                    model.strayMessage = "已结束 pid \(pid)（SIGTERM）" + Self.strayRestoreHint
+                case .escalated:
+                    model.strayProcesses.removeAll { $0.pid == pid }
+                    model.strayMessage = "已强制结束 pid \(pid)（SIGKILL）" + Self.strayRestoreHint
+                case .vanished:
+                    model.strayProcesses.removeAll { $0.pid == pid }
+                    model.strayMessage = "进程已退出"
+                case .accessDenied:
+                    model.strayMessage = "无权限结束 pid \(pid)"
+                case .identityChanged:
+                    model.strayMessage = "进程已变化，未发送信号；请重新扫描"
+                case .stillRunning:
+                    model.strayMessage = "强制结束未生效，pid \(pid) 仍在运行"
                 }
             }
         }
     }
 
-    /// 版本列表加载（版本选择展开时；近 20 条）。
-    @MainActor
-    private func loadSunshineReleases() {
-        let model = SettingsCoordinator.shared.model
-        let sunshineStore = self.sunshineStore
-        Task.detached(priority: .userInitiated) {
-            do {
-                let releases = try await sunshineStore.fetchReleases(limit: 20)
-                let supported = releases.filter { $0.isSupported && $0.downloadURL != nil }
-                await MainActor.run {
-                    model.releases = releases
-                    // 「当前版本」锚定实际安装版本（重启后显示仍正确）；
-                    // 未安装或安装版不在清单时，选最新受支持 tag 作安装目标
-                    let installed = ManagedSunshineStore.installedVersion().map { "v" + $0 }
-                    if let installed, supported.contains(where: { $0.tag == installed }) {
-                        model.selectedVersion = installed
-                    } else if let newest = supported.first?.tag {
-                        model.selectedVersion = newest
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    model.sunshineMessage = "版本列表加载失败：" + error.localizedDescription
-                }
-            }
-        }
-    }
+    /// 结束遗留进程后的后续提示：端口释放需手动重启对应屏实例。
+    private static let strayRestoreHint = "；若它占着某屏端口族，可在屏幕管理页对该屏点「重启串流」"
 
     // MARK: - 诊断与登录项
 
@@ -544,9 +633,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self?.resetDefaultSunshineScreenSelection()
             })
         model.sunshineCallbacks = SunshineCallbacks(
-            acquire: { [weak self] in self?.acquireSunshine() },
+            acquire: { [weak self] tag in self?.acquireSunshine(tag: tag) },
             checkUpdates: { [weak self] in self?.checkSunshineUpdates() },
-            loadReleases: { [weak self] in self?.loadSunshineReleases() })
+            scanStraySunshine: { [weak self] in self?.scanStraySunshine() },
+            terminateStraySunshine: { [weak self] pid in self?.terminateStraySunshine(pid: pid) })
         model.diagnosticsProvider = { [weak self] completion in
             self?.runDiagnostics(completion: completion)
         }

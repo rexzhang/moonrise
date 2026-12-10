@@ -53,6 +53,11 @@ public final class SunshineInstanceRegistry {
         instances[slotID] = nil
     }
 
+    /// 当前运行中的实例 pid（扫描遗留进程时用于排除受管实例）。
+    public func runningPIDs() -> Set<Int32> {
+        Set(allManagers().compactMap(\.runningPID))
+    }
+
     /// 全部实例状态行（诊断用）。
     public func statusLines() -> [String] {
         lock.lock()

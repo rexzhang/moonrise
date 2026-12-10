@@ -279,6 +279,11 @@ actor DisplayEngine {
         registry?.allManagers().forEach { try? $0.restart() }
     }
 
+    /// 运行中受管实例的 pid（扫描遗留进程时用于排除）。
+    func runningInstancePIDs() -> Set<Int32> {
+        registry?.runningPIDs() ?? []
+    }
+
     func setKeepHostScaling(_ enabled: Bool) {
         store.mutate { $0.keepHostScaling = enabled }
     }

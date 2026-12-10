@@ -70,13 +70,14 @@ struct ScreenCallbacks {
 
 /// Sunshine 页行内动作接线（AppController 组装）。
 struct SunshineCallbacks {
-    /// 获取/更新受管 Sunshine（安装目标取页面 Picker 的会话选择；locked 与 ready 通用）。
-    /// 重复触发同一 tag = 重新下载该版本（原「重新获取」语义）。
-    var acquire: (() -> Void)?
-    /// 检查更新（手动）。
+    /// 安装/更新受管 Sunshine（参数 = 安装目标 tag）。
+    var acquire: ((String) -> Void)?
+    /// 检查更新（手动；同时获取可用版本列表）。
     var checkUpdates: (() -> Void)?
-    /// 版本列表加载（近 20 条）。
-    var loadReleases: (() -> Void)?
+    /// 扫描非受管 Sunshine 进程（外部安装 + 上次运行遗留的受管实例孤儿）。
+    var scanStraySunshine: (() -> Void)?
+    /// 结束指定 pid（调用方已在界面上确认）。
+    var terminateStraySunshine: ((Int32) -> Void)?
 }
 
 /// 权限页状态快照（主线程每秒采集）。
@@ -108,18 +109,59 @@ final class SettingsModel: ObservableObject {
     private var permissionPollTask: Task<Void, Never>?
     /// 当前页实测内容高度（页面直报；preference 不穿透 TabView，根视图据此定窗口高）。
     @Published var pageContentHeight: CGFloat = 0
-    // MARK: Sunshine 页状态（writeState / acquire 流程驱动）
+    // MARK: Sunshine 页状态（writeState / 检查 / 安装流程驱动）
     @Published var sunshineReady = true
     @Published var sunshineInstalledVersion: String?
-    /// Picker 选择（会话内状态）：进页/检查更新时锚定实际安装版本，
-    /// 用户下拉即安装目标；空 = 列表未加载。
-    @Published var selectedVersion = ""
+    /// 可用版本列表（检查后填入；空 = 未取到）。
     @Published var releases: [ManagedSunshineStore.Release] = []
-    @Published var latestKnown: ManagedSunshineStore.Release?
+    /// 检查结论（nil = 尚未检查、检查失败或可用列表为空）。
+    @Published var sunshineUpdateStatus: ManagedSunshineStore.UpdateStatus?
+    /// 检查更新进行中（检查按钮禁用）。
+    @Published var sunshineChecking = false
+    /// 安装目标（弹窗下拉的选中项；由检查结果与弹窗维护）。
+    @Published var selectedVersion = ""
+    /// 安装进度阶段与非 nil 即进行中。
     @Published var acquirePhase: ManagedSunshineStore.Phase?
     @Published var acquireDone: Int64 = 0
     @Published var acquireTotal: Int64 = 0
+    /// 安装结果（弹窗显示）。
+    @Published var acquireMessage: String?
+    /// 本次安装成功（弹窗主按钮变「完成」）。
+    @Published var sunshineAcquireSucceeded = false
+    /// 检查结果（设置页版本组下方显示）。
     @Published var sunshineMessage: String?
+
+    /// 非受管进程：扫描与结束互斥的状态机。
+    enum StrayScanState: Equatable {
+        case idle
+        case scanning
+        case terminating(Int32)
+    }
+
+    @Published var strayScanState: StrayScanState = .idle
+    @Published var strayProcesses: [SunshineProcessInfo] = []
+    @Published var strayMessage: String?
+
+    var strayBusy: Bool { strayScanState != .idle }
+
+    /// 安装/更新入口标题（设置页与安装弹窗共用）。
+    var sunshineActionTitle: String {
+        ManagedSunshineStore.actionTitle(
+            status: sunshineUpdateStatus, isInstalled: sunshineReady,
+            isAcquiring: acquirePhase != nil)
+    }
+
+    /// 入口可点击：取得可用列表且不在检查中；安装进行中保持可点（重新打开弹窗）。
+    var sunshineActionEnabled: Bool {
+        guard !sunshineChecking else { return false }
+        if acquirePhase != nil { return true }
+        return !releases.isEmpty
+    }
+
+    /// 「检查」可点击：不动检查与安装同时进行。
+    var sunshineCheckEnabled: Bool {
+        !sunshineChecking && acquirePhase == nil
+    }
     /// 重置默认 Sunshine 屏幕选择：执行中（本按钮禁用）与结果消息（该行 .alert 呈现）。
     @Published var resetDefaultScreenBusy = false
     @Published var resetDefaultScreenMessage: String?
@@ -209,7 +251,7 @@ final class SettingsModel: ObservableObject {
 
 // MARK: - 场景窗口协调器
 
-/// 设置 / 修改 / 添加 / 配对窗口均由 SwiftUI 场景创建，AppKit 侧负责登记与设置窗口尺寸：
+/// 设置 / 修改 / 添加 / 配对 / 安装窗口均由 SwiftUI 场景创建，AppKit 侧负责登记与设置窗口尺寸：
 /// 场景窗口出现时打上 moonrise. 标识（激活策略判定与居中观察者靠它过滤）；设置窗口高度
 /// 跟随当前页实测内容（Settings 场景窗口不随内容理想尺寸重排，须 setFrame）；最后一个
 /// 窗口关闭后回到纯菜单栏形态。
@@ -240,8 +282,8 @@ final class SettingsCoordinator {
             }
             .store(in: &heightCancellables)
         // 场景窗口可见时登记：SwiftUI 场景窗口自带 identifier，不能靠 nil 判定——
-        // 设置窗口未在显示时，首个新出现的 titled 窗口即设置窗口；其余未带 moonrise.
-        // 标识的一律归为场景子窗口（子窗口只可能从设置页打开，时序无歧义）。
+        // 设置窗口未在显示时，首个新出现且未带 moonrise. 标识的 titled 窗口即设置窗口；
+        // 其余窗口归为场景子窗口（已登记的不重复处理）。
         observeWindow(NSWindow.didChangeOcclusionStateNotification) { [weak self] window in
             self?.handleOcclusionChange(window)
         }
@@ -249,7 +291,7 @@ final class SettingsCoordinator {
         observeWindow(NSWindow.didResizeNotification) { [weak self] window in
             self?.handleWindowResize(window)
         }
-        // 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）
+        // 窗口成为 key 后立即恢复常态层级（置顶提升的提前收尾）
         observeWindow(NSWindow.didBecomeKeyNotification) { [weak self] window in
             self?.handleWindowBecomeKey(window)
         }
@@ -287,7 +329,8 @@ final class SettingsCoordinator {
         guard let window,
               window.occlusionState.contains(.visible),
               window.styleMask.contains(.titled) else { return }
-        if window !== settingsWindow, settingsWindow?.isVisible != true {
+        if window !== settingsWindow, settingsWindow?.isVisible != true,
+           window.identifier?.rawValue != "moonrise.scene" {
             window.identifier = NSUserInterfaceItemIdentifier("moonrise.settings")
             settingsWindow = window
             centerOnMainScreen(window)
@@ -322,9 +365,10 @@ final class SettingsCoordinator {
         centerOnMainScreen(window)
     }
 
-    /// 设置窗成为 key 后立即恢复常态层级（置顶提升的提前收尾）。
+    /// 窗口成为 key 后恢复常态层级（置顶提升的提前收尾）。
     private func handleWindowBecomeKey(_ window: NSWindow?) {
-        guard let window, window === settingsWindow else { return }
+        guard let window,
+              window.identifier?.rawValue.hasPrefix("moonrise.") == true else { return }
         window.level = .normal
     }
 
@@ -680,18 +724,18 @@ struct GeneralPageView: View {
 
 struct SunshinePageView: View {
     @ObservedObject var model: SettingsModel
+    @Environment(\.openWindow) private var openWindow
     /// 重置默认 Sunshine 屏幕选择的确认弹窗。
     @State private var showResetDefaultScreenAlert = false
+    /// 待确认结束的非受管进程（视图本地交互状态）。
+    @State private var pendingTermination: SunshineProcessInfo?
 
     var body: some View {
         GlassSurfaceContainer(spacing: 12) {
         VStack(alignment: .leading, spacing: 16) {
             statusSection
             versionSection
-            // 进度与结果文案紧跟版本组：反馈距离触发点一屏之内
-            if model.acquirePhase != nil {
-                progressSection
-            }
+            // 结果文案紧贴触发点：检查结果与安装结果同处一组下方
             if let message = model.sunshineMessage {
                 Text(message)
                     .font(.callout)
@@ -699,15 +743,13 @@ struct SunshinePageView: View {
             }
             sunshineInfoSection
             defaultSunshineSection
+            strayProcessSection
         }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .modifier(ContentSizeReporter { size in model.reportContentSize(size, for: .sunshine) })
-        .task {
-            model.sunshineCallbacks.loadReleases?()
-        }
         .alert("重置 Sunshine 的默认屏幕？", isPresented: $showResetDefaultScreenAlert) {
             Button("取消", role: .cancel) {}
             Button("重置屏幕选择") { model.callbacks.resetDefaultSunshineScreen?() }
@@ -732,7 +774,7 @@ struct SunshinePageView: View {
             RichRow(symbol: "checkmark.seal", title: model.sunshineReady ? "就绪" : "未获取",
                     detail: model.sunshineReady
                         ? "受管副本（官方 release 下载并验签，来源路径见下方详细信息）"
-                        : "尚未获取受管 Sunshine——在下方版本区点「获取」后即可使用屏幕功能") {}
+                        : "尚未安装受管 Sunshine——点下方「检查」再「安装」后即可使用屏幕功能") {}
         }
     }
 
@@ -748,56 +790,109 @@ struct SunshinePageView: View {
         }
     }
 
+    // MARK: 非受管进程（手动扫描 → 逐进程确认结束）
+
+    private var strayProcessSection: some View {
+        SettingsGroupBox(title: "非 MoonRise 管理的 Sunshine 进程") {
+            RichRow(symbol: "magnifyingglass",
+                    title: "扫描不在 MoonRise 管理下的 Sunshine",
+                    detail: "含外部安装的 Sunshine 与上次运行遗留的受管实例；正在运行的受管实例不会列出，结束前需确认") {
+                Button(model.strayScanState == .scanning ? "扫描中…" : "扫描") {
+                    model.sunshineCallbacks.scanStraySunshine?()
+                }
+                .disabled(model.strayBusy)
+            }
+            ForEach(model.strayProcesses) { process in
+                StrayProcessRow(process: process, busy: model.strayBusy) { pending in
+                    pendingTermination = pending
+                }
+            }
+            if let message = model.strayMessage {
+                Divider()
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
+        }
+        .confirmationDialog(
+            "结束该 Sunshine 进程？",
+            isPresented: pendingTerminationBinding,
+            presenting: pendingTermination
+        ) { process in
+            Button("结束", role: .destructive) {
+                pendingTermination = nil
+                model.sunshineCallbacks.terminateStraySunshine?(process.pid)
+            }
+            Button("取消", role: .cancel) { pendingTermination = nil }
+        } message: { process in
+            Text("将结束 pid \(String(process.pid))（\(process.kindLabel)）：\n\(process.executablePath)\n\n先发送 SIGTERM，3 秒未退出再强制结束；正在串流的会话会中断。")
+        }
+    }
+
+    private var pendingTerminationBinding: Binding<Bool> {
+        Binding(
+            get: { pendingTermination != nil },
+            set: { if !$0 { pendingTermination = nil } })
+    }
+
     // MARK: Sunshine 信息（本地安装相关，逐行可复制）
 
     @State private var infoExpanded = false
 
     private var versionSection: some View {
-        SettingsGroupBox(title: "版本 · 支持的最低版本 \(ManagedSunshineStore.minimumSupportedVersion)") {
-            RichRow(symbol: "list.bullet",
-                    title: model.sunshineReady ? "当前版本" : "安装版本",
+        SettingsGroupBox(title: "版本") {
+            RichRow(symbol: "tag", title: "当前版本",
                     detail: model.sunshineReady
-                        ? "正在使用的版本；下拉切换安装目标，清单仅含达标的受支持版本"
-                        : "尚未安装——下拉选择要安装的版本，点下方「获取」开始") {
-                HStack(spacing: 8) {
-                    Picker("", selection: versionBinding) {
-                        ForEach(model.releases.filter { $0.isSupported && $0.downloadURL != nil }) { release in
-                            Text(release.tag).tag(release.tag)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 200)
-                    .disabled(model.acquirePhase != nil)
-                    Button("检查更新") { model.sunshineCallbacks.checkUpdates?() }
-                        .disabled(model.acquirePhase != nil)
-                }
+                        ? "正在使用的受管版本"
+                        : "尚未安装，点下方「检查」后安装") {
+                Text(model.sunshineInstalledVersion.map { "v" + $0 } ?? "-")
+                    .font(.body.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(model.sunshineReady ? .primary : .secondary)
             }
             Divider()
             RichRow(symbol: "square.and.arrow.down", title: "安装与更新",
-                    detail: model.sunshineReady
-                        ? "安装所选版本并换装（实例将串行重启，串流短暂中断）；重复点「更新」即重新获取所选版本"
-                        : "下载所选版本并安装为受管副本") {
-                Button(model.sunshineReady ? "更新" : "获取") { model.sunshineCallbacks.acquire?() }
-                    .prominentGlassButton()
-                    .disabled(model.acquirePhase != nil)
+                    detail: acquireDetail) {
+                HStack(spacing: 8) {
+                    Button("检查") { model.sunshineCallbacks.checkUpdates?() }
+                        .disabled(!model.sunshineCheckEnabled)
+                    Button(model.sunshineActionTitle) { openInstallWindow() }
+                        .prominentGlassButton()
+                        .disabled(!model.sunshineActionEnabled)
+                }
             }
         }
     }
 
-    private var progressSection: some View {
-        SettingsGroupBox(title: "下载进度 · \(phaseText)") {
-            VStack(alignment: .leading, spacing: 6) {
-                if model.acquirePhase == .downloading, model.acquireTotal > 0 {
-                    ProgressView(value: Double(model.acquireDone), total: Double(model.acquireTotal))
-                    Text("\(model.acquireDone / 1_048_576) / \(model.acquireTotal / 1_048_576) MB")
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-            .padding(.vertical, 2)
+    /// 「安装与更新」行说明：随检查结论变化（结论细节由下方结果文案给出）。
+    private var acquireDetail: String {
+        switch model.sunshineUpdateStatus {
+        case .updateAvailable(let installedTag, let latestTag):
+            return "当前 \(installedTag)，可安装 \(latestTag)"
+        case .upToDate:
+            return "已安装的是最新受管版本"
+        case .installedAhead(let installedTag, let latestTag):
+            return "已安装版本 \(installedTag) 晚于最新发布 \(latestTag)（异常）"
+        case .notInstalled:
+            return "下载所选版本并安装为受管副本"
+        case .none:
+            return model.sunshineReady
+                ? "点「检查」获取可用版本列表"
+                : "检查后选择版本，安装为受管副本"
         }
+    }
+
+    /// 打开安装弹窗：非安装进行中时重置安装目标与上次结果。
+    private func openInstallWindow() {
+        if model.acquirePhase == nil {
+            model.selectedVersion = model.releases.first?.tag ?? ""
+            model.acquireMessage = nil
+            model.sunshineAcquireSucceeded = false
+        }
+        openWindow(id: MoonRiseScene.sunshineInstall)
     }
 
     private var sunshineInfoSection: some View {
@@ -871,22 +966,49 @@ struct SunshinePageView: View {
         }
     }
 
-    private var phaseText: String {
-        switch model.acquirePhase {
-        case .fetching: return "查询版本"
-        case .downloading: return "下载中"
-        case .extracting: return "提取"
-        case .verifying: return "验签"
-        case .swapping: return "换装（实例重启）"
-        case .none: return ""
+}
+extension SunshineProcessInfo {
+    /// 界面用类别名。
+    var kindLabel: String {
+        switch kind {
+        case .external: return "外部 Sunshine"
+        case .orphanedManaged: return "MoonRise 遗留实例"
+        }
+    }
+}
+
+/// 单个非受管 Sunshine 进程行（只读数据 + 结束回调；确认由父视图负责）。
+struct StrayProcessRow: View {
+    let process: SunshineProcessInfo
+    let busy: Bool
+    let onTerminate: (SunshineProcessInfo) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            RichRow(symbol: process.kind == .orphanedManaged ? "exclamationmark.arrow.circlepath" : "shippingbox",
+                    title: "pid \(process.pid) · \(process.kindLabel)",
+                    detail: displayedPath) {
+                Button("结束") { onTerminate(process) }
+                    .disabled(busy)
+                    .accessibilityLabel(Text("结束 pid " + String(process.pid)))
+            }
         }
     }
 
-    private var versionBinding: Binding<String> {
-        Binding(
-            get: { model.selectedVersion },
-            set: { model.selectedVersion = $0 })
+    /// 单行展示：家目录缩写 + 过长中间截断（完整路径在确认框里给出）。
+    private var displayedPath: String {
+        let shortened = process.executablePath.replacingOccurrences(
+            of: NSHomeDirectory(), with: "~")
+        guard shortened.count > processPathDisplayLimit else { return shortened }
+        let head = shortened.prefix(processPathHeadLength)
+        let tail = shortened.suffix(processPathTailLength)
+        return "\(head)…\(tail)"
     }
+
+    private let processPathDisplayLimit = 76
+    private let processPathHeadLength = 32
+    private let processPathTailLength = 40
 }
 
 // MARK: - 屏幕页面

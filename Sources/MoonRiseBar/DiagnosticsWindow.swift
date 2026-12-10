@@ -77,7 +77,7 @@ enum DiagnosticsModel {
                                    detail: Paths.managedSunshineBundleURL.path, status: .ok))
         } else {
             common.append(CheckRow(symbol: "shippingbox", title: "Sunshine 受管副本",
-                                   detail: "未获取——设置 → Sunshine 页点「获取」", status: .err))
+                                   detail: "未获取——设置 → Sunshine 页点「检查」后「安装」", status: .err))
         }
         sections.append(CheckSection(header: nil, slotID: nil, rows: common))
 

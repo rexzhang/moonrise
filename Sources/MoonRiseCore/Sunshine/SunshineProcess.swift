@@ -9,6 +9,8 @@ public protocol SunshineManaging {
     func restart() throws
     /// 供菜单展示的单行运行状态。
     func statusLine() -> String
+    /// 当前子进程 pid（运行中才有；用于区分受管实例与遗留进程）。
+    var runningPID: Int32? { get }
 }
 
 public struct SunshineInstallInfo {

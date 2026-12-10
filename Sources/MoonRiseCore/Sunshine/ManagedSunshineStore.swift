@@ -83,10 +83,19 @@ public final class ManagedSunshineStore: Sendable {
         return FileManager.default.isExecutableFile(atPath: path)
     }
 
-    /// 已装版本（bundle Info.plist CFBundleShortVersionString）。
+    /// 已装版本（受管 bundle 的 CFBundleShortVersionString）。
     public static func installedVersion() -> String? {
-        guard let bundle = Bundle(url: Paths.managedSunshineBundleURL) else { return nil }
-        return bundle.infoDictionary?["CFBundleShortVersionString"] as? String
+        bundleVersion(at: Paths.managedSunshineBundleURL)
+    }
+
+    /// 读 bundle 版本号：直接解析 Info.plist——NSBundle 按路径缓存信息，换装后同路径会返回旧版本。
+    static func bundleVersion(at bundleURL: URL) -> String? {
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let info = plist as? [String: Any]
+        else { return nil }
+        return info["CFBundleShortVersionString"] as? String
     }
 
     /// 本机编译架构 → 资产名后缀（arm64 / x86_64）。
@@ -143,6 +152,51 @@ public final class ManagedSunshineStore: Sendable {
                 isPrerelease: r.prerelease,
                 downloadURL: asset?.browser_download_url,
                 size: asset?.size)
+        }
+    }
+
+    // MARK: - 版本判定（检查更新结论与按钮标题的唯一来源）
+
+    /// 检查更新的结论（由可用版本列表与已装版本比对得出）。
+    public enum UpdateStatus: Equatable, Sendable {
+        /// 未安装受管副本。
+        case notInstalled(latestTag: String)
+        /// 已安装，可用列表首项更新。
+        case updateAvailable(installedTag: String, latestTag: String)
+        /// 已安装且与列表首项数值相同。
+        case upToDate(installedTag: String, latestTag: String)
+        /// 已装版本比列表首项还新（异常：该版本已不在列表内）。
+        case installedAhead(installedTag: String, latestTag: String)
+    }
+
+    /// 可安装的 release：达到最低版本且提供本机架构安装包。
+    public static func installableReleases(in releases: [Release]) -> [Release] {
+        releases.filter { $0.isSupported && $0.downloadURL != nil }
+    }
+
+    /// 检查结论：`releases` 传可用列表，空列表返回 nil（未取到可用版本）。
+    /// 已装 tag 只在受管副本就绪时传入。
+    public static func updateStatus(installedTag: String?, releases: [Release]) -> UpdateStatus? {
+        guard let latestTag = releases.first?.tag else { return nil }
+        guard let installedTag else { return .notInstalled(latestTag: latestTag) }
+        if isVersion(latestTag, atLeast: installedTag), isVersion(installedTag, atLeast: latestTag) {
+            return .upToDate(installedTag: installedTag, latestTag: latestTag)
+        }
+        if isVersion(installedTag, atLeast: latestTag) {
+            return .installedAhead(installedTag: installedTag, latestTag: latestTag)
+        }
+        return .updateAvailable(installedTag: installedTag, latestTag: latestTag)
+    }
+
+    /// 安装/更新入口按钮标题（设置页与安装弹窗共用）。
+    /// 安装进行中优先；未就绪优先于任何检查结论。
+    public static func actionTitle(status: UpdateStatus?, isInstalled: Bool, isAcquiring: Bool) -> String {
+        if isAcquiring { return "查看进度" }
+        guard isInstalled else { return "安装" }
+        switch status {
+        case .updateAvailable: return "更新"
+        case .upToDate, .installedAhead: return "强制更新"
+        case .notInstalled, .none: return "更新"
         }
     }
 
@@ -312,8 +366,7 @@ public final class ManagedSunshineStore: Sendable {
         guard output.contains("TeamIdentifier=\(Self.expectedTeamIdentifier)") else {
             throw SunshineError.verifyFailed(reason: "签名身份非 LizardByte 官方（TeamIdentifier 不匹配）")
         }
-        guard let bundle = Bundle(url: stagedBundle),
-              let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String else {
+        guard let version = Self.bundleVersion(at: stagedBundle) else {
             throw SunshineError.verifyFailed(reason: "bundle Info.plist 缺失或无版本号")
         }
         let expected = expectedTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))

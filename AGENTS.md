@@ -4,7 +4,7 @@
 
 ## 语言
 
-文档、代码注释、提交信息一律中文。提交信息用 Conventional Commits：type 用英文标准词（feat/fix/refactor/chore/docs/test/perf），描述用中文。本项目覆盖"提交信息用英文"的任何全局约定。文档中的流程图一律用 Mermaid 绘制。UI 一律 SwiftUI（整个 app 统一 macOS 27 设计语言：系统默认控件 + 当前推荐 API/样式，不做自定义皮肤；自定义表面统一 Liquid Glass——全部经 Sources/MoonRiseBar/GlassSurface.swift 助手门控（macOS 26+ glassEffect/GlassEffectContainer/.glassProminent，低版本回退材质底色），新增表面不得绕过助手直写背景；菜单栏为 MenuBarExtra(.menu) 标准菜单（每屏项圆点图标 = NSImage 彩色渲染、isTemplate 关闭；切换失败弹 NSAlert），窗口全部由 SwiftUI 场景承载（Settings / WindowGroup / Window）；AppKit 仅限白名单：生命周期桥（NSApplicationDelegateAdaptor）、SettingsCoordinator 窗口协调、BrandGlyph NSImage、NSPasteboard/NSWorkspace/SMAppService 工具。一切 NSMenu/NSWindow/NSStatusItem 操作禁止在主线程外执行——后台线程 AppKit 窗口布局会触发 CoreAutoLayout 断言直接 abort（2026-11-13 崩溃实测）。弹出的窗口（设置/添加/修改/配对）一律在主显示器居中并置顶显示（occlusion 登记处 orderFrontRegardless 对冲）。按屏幕组织信息时以屏幕为单位分组、内部以 slotID 为键、显示用屏幕名。叙述性文本含多条目时换行排版（不内联拼接）；按钮布局左右居中或靠右。
+文档、代码注释、提交信息一律中文。提交信息用 Conventional Commits：type 用英文标准词（feat/fix/refactor/chore/docs/test/perf），描述用中文。本项目覆盖"提交信息用英文"的任何全局约定。文档中的流程图一律用 Mermaid 绘制。UI 一律 SwiftUI（整个 app 统一 macOS 27 设计语言：系统默认控件 + 当前推荐 API/样式，不做自定义皮肤；自定义表面统一 Liquid Glass——全部经 Sources/MoonRiseBar/GlassSurface.swift 助手门控（macOS 26+ glassEffect/GlassEffectContainer/.glassProminent，低版本回退材质底色），新增表面不得绕过助手直写背景；菜单栏为 MenuBarExtra(.menu) 标准菜单（每屏项圆点图标 = NSImage 彩色渲染、isTemplate 关闭；切换失败弹 NSAlert），窗口全部由 SwiftUI 场景承载（Settings / WindowGroup / Window）；AppKit 仅限白名单：生命周期桥（NSApplicationDelegateAdaptor）、SettingsCoordinator 窗口协调、BrandGlyph NSImage、NSPasteboard/NSWorkspace/SMAppService 工具。一切 NSMenu/NSWindow/NSStatusItem 操作禁止在主线程外执行——后台线程 AppKit 窗口布局会触发 CoreAutoLayout 断言直接 abort（2026-11-13 崩溃实测）。弹出的窗口（设置/添加/修改/配对/安装）一律在主显示器居中并置顶显示（occlusion 登记处 orderFrontRegardless 对冲）。按屏幕组织信息时以屏幕为单位分组、内部以 slotID 为键、显示用屏幕名。叙述性文本含多条目时换行排版（不内联拼接）；按钮布局左右居中或靠右。
 
 ## 项目一句话
 
@@ -25,13 +25,13 @@ MoonRise：菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏�
 - 设置存储单一来源 = ConfigStore（@Observable，UserDefaults 单键 "appConfig" JSON blob）；全部设置修改经 store.mutate 收口；旧 config.json 首启自动导入并归档 .imported。无端口槽（sunshinePort == nil）只在 ConfigStore 串行入口补分配（48089 起步进 100、整端口族 bind 探测、排除默认族 47989 重叠；先预留全部已冻结端口含停用槽，分配结果先持久化再发布）；已冻结端口与槽位身份字段永不重排。blob 或旧文件解码失败时保留源数据不迁移（不覆盖、不归档、不清孤儿目录）。Sunshine 二进制来源唯一 = 受管目录（~/.config/moonrise/sunshine/Sunshine.app，ManagedSunshineStore 手动获取：官方 release → 本机架构资产 → 验签 TeamID F8XQ7XCN2R → 原子换装）；获取仅手动触发；未获取 = 锁定态（不建屏/不启实例/不同步 conf，功能整体禁用并引导设置窗口 Sunshine 页）。
 - 多实例捕获按二进制路径串行化（macOS 27 实测：同路径第二进程进入捕获永久挂起）→ 每实例必须独立二进制副本路径（与源不一致时刷新）；实例的启动/重启必须串行执行。
 - 副本形态（spike S8）：受管源与实例副本均为官方 .app 整 bundle 拷贝——官方二进制带启动约束，裸拷贝在 bundle 外 exec 即被 SIGKILL（秒退循环 code=9）。托盘抑制走 conf 键 system_tray = disabled（上游原生），不得用 QT_QPA_PLATFORM=minimal（官方包 Qt 无 minimal 平台插件，注入即启动崩溃）。
-- 绝不扫描、清杀或接管外部 Sunshine 进程：MoonRise 只 stop 自己 spawn 的子进程（registry 持有的 Process），归属不明的进程一律不发信号、不按名称/路径/端口终止——用户独立 Sunshine（含 fork 出的子进程）必须安然无恙；端口被占时报错留槽，不换号不杀占用者。受管子进程设逐槽 HOME（<实例>/home/）隔离 Sunshine 隐式写入（apps.json/封面等按 HOME 派生 appdata）。
+- 不主动扫描、不按名称/路径/端口盲目终止外部 Sunshine 进程：唯一例外 = 设置 → Sunshine 页「非 MoonRise 管理的 Sunshine 进程」中用户逐进程确认后的「结束」操作（只对单个 pid 发信号，先 SIGTERM、未退再 SIGKILL，强制前复核可执行路径；受管实例与自身进程不列出、不发信号）。除此之外 MoonRise 只 stop 自己 spawn 的子进程（registry 持有的 Process），归属不明的进程一律不发信号；端口被占时报错留槽，不换号不杀占用者。受管子进程设逐槽 HOME（<实例>/home/）隔离 Sunshine 隐式写入（apps.json/封面等按 HOME 派生 appdata）。
 - 实例 Web API 通道（InstanceWebAPI.Connection）：仅连 loopback https://localhost:<base+1>，以槽内受管证书（credentials/cacert.pem）pin 服务端叶证书——证书缺失或不匹配一律取消请求，凭据与写操作绝不发往身份不符的端口；不跟随重定向。给端口装一层假 Sunshine 也拿不到凭据。
 - 屏幕捕获/输入注入的 TCC 按责任进程评估：Sunshine 是 MoonRise 子进程，tccd 检查的是 MoonRise 的权限——给 sunshine 二进制授权无效，条目必须落在 MoonRise（com.rexzhang.moonrise）上。条目注册由 MoonRise 本进程调用 CGRequestScreenCaptureAccess 完成；实测 Duet 走 kTCCServiceRemoteDesktop（无 ScreenCapture 条目）也可捕获，如 MoonRise 授权后仍失败可研究该路径。
 
 ## 验证
 
-swift build && swift test（93 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断页）核对（含捕获权限日志推断）。
+swift build && swift test（123 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断页）核对（含捕获权限日志推断）。
 
 构建与错误处理：改动视图（SwiftUI）后用 XcodeBuildMCP 工具触发构建验证；编译失败时先读编译诊断、只修诊断指向的问题，再排查其它文件。
 
