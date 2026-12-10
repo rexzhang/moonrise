@@ -34,7 +34,7 @@ bash scripts/install-app.sh
   - State/：StateFile（运行态落盘，只写不读）
   - Display/：HostDisplayModeKeeper（host 缩放基线保持）
   - Support/：Fnv1a、Log、Paths
-- Sources/MoonRiseBar：菜单栏 App（MoonRiseApp @main 场景定义、AppController 相位与编排、DisplayOrchestrator 建屏与收敛执行、SettingsWindow 设置五页 + 修改/添加视图、PairingWindow、ScreenEditWindow、DiagnosticsWindow 诊断检查模型、BrandGlyph、ListContentSizeKey）
+- Sources/MoonRiseBar：菜单栏 App（MoonRiseApp @main 场景定义、AppController 相位与编排、DisplayOrchestrator 建屏与收敛执行、SettingsWindow 设置六页 + 修改/添加视图、PairingWindow、ScreenEditWindow、DiagnosticsWindow 诊断检查模型、BrandGlyph、ListContentSizeKey）
 - Tests/MoonRiseCoreTests：核心库单测
 - AGENTS.md：AI 编码代理的项目规则（硬约束清单，改动 VirtualDisplay 层前必读）
 - Plans/implementation-plan.md：设计决策与实测结论记录；Plans/multi-display-spike.md：多屏与多实例实测报告
@@ -48,7 +48,7 @@ MoonRise 在 host（本机 Mac）上用 CoreGraphics 私有 API 创建 HiDPI 虚
 ```mermaid
 flowchart LR
     subgraph host["host（Mac）"]
-        app["MoonRise.app<br/>（菜单栏：状态 + 每屏开关；设置窗口：通用/屏幕管理/Sunshine/权限/诊断）"]
+        app["MoonRise.app<br/>（菜单栏：状态 + 每屏开关；设置窗口：通用/屏幕管理/Sunshine/权限/诊断/关于）"]
         s1["虚拟屏 Moon 1<br/>2560×1600 HiDPI@60"]
         s2["虚拟屏 Moon N<br/>（逐屏规格）"]
         inst["受管 Sunshine 实例 ×N<br/>（独立 conf/二进制副本/凭据/端口/HOME）"]

@@ -76,9 +76,7 @@ struct MoonRiseApp: App {
         case .starting:
             Text("启动中…")
         case .locked:
-            Button("Sunshine 未就绪 — 点击设置") {
-                SettingsCoordinator.shared.showSettings(page: .sunshine)
-            }
+            SettingsMenuItem(title: "Sunshine 未就绪 — 点击设置", page: .sunshine)
         case .running:
             Text(aggregateText)
         case .degraded(let message):
@@ -99,6 +97,8 @@ struct MoonRiseApp: App {
             Label("设置…", systemImage: "gearshape")
         }
         Divider()
+        SettingsMenuItem(title: "关于 MoonRise", page: .about)
+        Divider()
         Button("退出") {
             NSApp.terminate(nil)
         }
@@ -112,6 +112,22 @@ struct MoonRiseApp: App {
         let instancesTotal = summaries.filter { $0.enabled }.count
         let instancesRunning = summaries.filter { $0.enabled && $0.instanceRunning }.count
         return "\(enabledCount) 屏 · 串流 \(streamingCount) · 实例 \(instancesRunning)/\(instancesTotal)"
+    }
+}
+
+/// 菜单项：打开设置窗口并直达指定页。
+/// 打开动作走 SwiftUI `openSettings`（macOS 14+ 场景动作）——菜单跟踪期间
+/// `NSApp.sendAction(showSettingsWindow:)` 会派发成功却不真正开窗。
+private struct SettingsMenuItem: View {
+    let title: String
+    let page: SettingsPage
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button(title) {
+            SettingsCoordinator.shared.prepareSettingsScene(page: page)
+            openSettings()
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 // SettingsWindow.swift — MoonRise 设置窗口：SwiftUI Settings 场景承载（tab = 标准工具栏 tab），
-// 本文件含页面定义 / 状态模型 / 通用构件 / 四页面视图 / 场景窗口协调器（SettingsCoordinator：
+// 本文件含页面定义 / 状态模型 / 通用构件 / 六页面视图 / 场景窗口协调器（SettingsCoordinator：
 // 场景窗口登记与居中、内容驱动高度、激活策略随窗口开关切换 .regular / .accessory）。
 
 import AppKit
@@ -16,6 +16,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case sunshine
     case permission
     case diagnostics
+    case about
 
     var id: String { rawValue }
 
@@ -26,6 +27,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .sunshine: return "Sunshine"
         case .permission: return "权限"
         case .diagnostics: return "诊断"
+        case .about: return "关于"
         }
     }
 
@@ -36,6 +38,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .sunshine: return "arrow.down.circle"
         case .permission: return "lock.shield"
         case .diagnostics: return "stethoscope"
+        case .about: return "info.circle"
         }
     }
 }
@@ -337,14 +340,12 @@ final class SettingsCoordinator {
             syncSettingsWindowSize()
             onSettingsShown?()
             raiseToFront(window)
-            if let page = pendingPage {
-                pendingPage = nil
-                model.page = page
-                // 场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——再补一次
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                    self?.model.page = page
-                }
-            }
+            applyPendingPage()
+            return
+        }
+        if window === settingsWindow {
+            // 关闭后复用的同一窗口重新可见：同样要兑现直达页
+            applyPendingPage()
             return
         }
         if window.identifier?.rawValue.hasPrefix("moonrise.") != true {
@@ -353,6 +354,16 @@ final class SettingsCoordinator {
             // 子窗前置时设置窗回常态层级，避免浮层压住子窗
             settingsWindow?.level = .normal
             raiseToFront(window)
+        }
+    }
+
+    /// 兑现直达页：场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——0.4s 后补一次。
+    private func applyPendingPage() {
+        guard let page = pendingPage else { return }
+        pendingPage = nil
+        model.page = page
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.model.page = page
         }
     }
 
@@ -418,6 +429,17 @@ final class SettingsCoordinator {
         }
         pendingPage = page
         openSettingsScene()
+    }
+
+    /// 菜单项经 SwiftUI `openSettings` 动作打开设置场景前的登记：记录直达页并置前。
+    /// 场景打开本身交给 openSettings（菜单跟踪期间 sendAction 不可靠，见 openSettingsScene）。
+    func prepareSettingsScene(page: SettingsPage) {
+        if let settingsWindow, settingsWindow.isVisible {
+            model.page = page
+            raiseToFront(settingsWindow)
+        } else {
+            pendingPage = page
+        }
     }
 
     /// 设置窗口尺寸 = 设计定宽 780 + 当前页实测高（+ 标题栏与工具栏 tab 条 80），钳制后居中。
@@ -543,6 +565,7 @@ struct SettingsRootView: View {
                 Tab("Sunshine", systemImage: "arrow.down.circle", value: .sunshine) { pageContent(.sunshine) }
                 Tab("权限", systemImage: "lock.shield", value: .permission) { pageContent(.permission) }
                 Tab("诊断", systemImage: "stethoscope", value: .diagnostics) { pageContent(.diagnostics) }
+                Tab("关于", systemImage: "info.circle", value: .about) { pageContent(.about) }
             }
         } else {
             TabView(selection: $model.page) {
@@ -561,6 +584,9 @@ struct SettingsRootView: View {
                 pageContent(.diagnostics)
                     .tabItem { Label("诊断", systemImage: "stethoscope") }
                     .tag(SettingsPage.diagnostics)
+                pageContent(.about)
+                    .tabItem { Label("关于", systemImage: "info.circle") }
+                    .tag(SettingsPage.about)
             }
         }
     }
@@ -573,6 +599,7 @@ struct SettingsRootView: View {
         case .sunshine: SunshinePageView(model: model)
         case .permission: PermissionPageView(model: model)
         case .diagnostics: DiagnosticsPageView(model: model)
+        case .about: AboutPageView(model: model)
         }
     }
 }
@@ -1427,5 +1454,112 @@ struct PermissionPageView: View {
             return lines
         }
         return ["权限就绪 ✓。Sunshine 进程与编码器探测状态见「Sunshine」页。"]
+    }
+}
+
+// MARK: - 关于页面（应用身份 / 版本 / 简介 / 链接 / 第三方致谢）
+
+struct AboutPageView: View {
+    @ObservedObject var model: SettingsModel
+
+    private static let repoURL = URL(string: "https://github.com/rexzhang/moonrise")!
+    private static let releasesURL = URL(string: "https://github.com/rexzhang/moonrise/releases")!
+    private static let licenseURL = URL(string: "https://mozilla.org/MPL/2.0/")!
+
+    var body: some View {
+        GlassSurfaceContainer(spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
+            header
+
+            SettingsGroupBox(title: "项目") {
+                Text("MoonRise 创建 HiDPI 虚拟扩展屏（Moon 1…Moon N），每块屏绑定一个 MoonRise 托管的独立 Sunshine 实例；Moonlight 客户端分别连接各屏端口，多台客户端可同时各连一块屏。退出 MoonRise 即销毁全部虚拟屏并停止实例。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+
+            SettingsGroupBox(title: "链接") {
+                RichRow(symbol: "chevron.left.forwardslash.chevron.right",
+                        title: "源代码仓库",
+                        detail: "源码、开发文档与问题反馈") {
+                    Link("github.com/rexzhang/moonrise", destination: Self.repoURL)
+                        .font(.callout)
+                }
+                Divider()
+                RichRow(symbol: "tag", title: "版本发布",
+                        detail: "更新日志与安装包") {
+                    Link("github.com/rexzhang/moonrise/releases", destination: Self.releasesURL)
+                        .font(.callout)
+                }
+                Divider()
+                RichRow(symbol: "doc.text", title: "开源许可证",
+                        detail: "Mozilla Public License 2.0") {
+                    Link("mozilla.org/MPL/2.0", destination: Self.licenseURL)
+                        .font(.callout)
+                }
+            }
+
+            SettingsGroupBox(title: "第三方致谢") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sunshine：串流组件来自 LizardByte 官方发行（安装时验签 TeamID，最低支持版本 v2026.1112）。")
+                    Text("CGVirtualDisplay：虚拟屏基于 macOS 私有 API 的本地薄封装（Objective-C 手动引用计数）。")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            }
+        }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(ContentSizeReporter { size in model.reportContentSize(size, for: .about) })
+    }
+
+    private var header: some View {
+        HStack(spacing: 16) {
+            if let icon = Self.appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 72, height: 72)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("MoonRise")
+                    .font(.title2.weight(.semibold))
+                Text("版本 \(Self.appVersion)（构建 \(Self.appBuild)）")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text("把另一台 Mac 变成 HiDPI 扩展屏的菜单栏应用")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: 应用身份（按 bundle 资源名读取；调试运行无 .app 外壳时取不到图标属预期）
+
+    @MainActor
+    private static var appIcon: NSImage? {
+        let iconName = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String
+        if let iconName {
+            if let image = NSImage(named: iconName) { return image }
+            if let url = Bundle.main.url(forResource: iconName, withExtension: "icns"),
+               let image = NSImage(contentsOf: url) { return image }
+        }
+        return NSImage(named: NSImage.applicationIconName)
+    }
+
+    private static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+    }
+
+    private static var appBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
     }
 }

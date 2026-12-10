@@ -4,7 +4,7 @@
 
 ## 语言
 
-文档、代码注释、提交信息一律中文。提交信息用 Conventional Commits：type 用英文标准词（feat/fix/refactor/chore/docs/test/perf），描述用中文。本项目覆盖"提交信息用英文"的任何全局约定。文档中的流程图一律用 Mermaid 绘制。UI 一律 SwiftUI（整个 app 统一 macOS 27 设计语言：系统默认控件 + 当前推荐 API/样式，不做自定义皮肤；自定义表面统一 Liquid Glass——全部经 Sources/MoonRiseBar/GlassSurface.swift 助手门控（macOS 26+ glassEffect/GlassEffectContainer/.glassProminent，低版本回退材质底色），新增表面不得绕过助手直写背景；菜单栏为 MenuBarExtra(.menu) 标准菜单（每屏项圆点图标 = NSImage 彩色渲染、isTemplate 关闭；切换失败弹 NSAlert），窗口全部由 SwiftUI 场景承载（Settings / WindowGroup / Window）；AppKit 仅限白名单：生命周期桥（NSApplicationDelegateAdaptor）、SettingsCoordinator 窗口协调、BrandGlyph NSImage、NSPasteboard/NSWorkspace/SMAppService 工具。一切 NSMenu/NSWindow/NSStatusItem 操作禁止在主线程外执行——后台线程 AppKit 窗口布局会触发 CoreAutoLayout 断言直接 abort（2026-11-13 崩溃实测）。弹出的窗口（设置/添加/修改/配对/安装）一律在主显示器居中并置顶显示（occlusion 登记处 orderFrontRegardless 对冲）。按屏幕组织信息时以屏幕为单位分组、内部以 slotID 为键、显示用屏幕名。叙述性文本含多条目时换行排版（不内联拼接）；按钮布局左右居中或靠右。
+文档、代码注释、提交信息一律中文。提交信息用 Conventional Commits：type 用英文标准词（feat/fix/refactor/chore/docs/test/perf），描述用中文。本项目覆盖"提交信息用英文"的任何全局约定。文档中的流程图一律用 Mermaid 绘制。UI 一律 SwiftUI（整个 app 统一 macOS 27 设计语言：系统默认控件 + 当前推荐 API/样式，不做自定义皮肤；自定义表面统一 Liquid Glass——全部经 Sources/MoonRiseBar/GlassSurface.swift 助手门控（macOS 26+ glassEffect/GlassEffectContainer/.glassProminent，低版本回退材质底色），新增表面不得绕过助手直写背景；菜单栏为 MenuBarExtra(.menu) 标准菜单（每屏项圆点图标 = NSImage 彩色渲染、isTemplate 关闭；切换失败弹 NSAlert），窗口全部由 SwiftUI 场景承载（Settings / WindowGroup / Window）；AppKit 仅限白名单：生命周期桥（NSApplicationDelegateAdaptor）、SettingsCoordinator 窗口协调、NSImage（BrandGlyph、关于页应用图标）、NSPasteboard/NSWorkspace/SMAppService 工具。一切 NSMenu/NSWindow/NSStatusItem 操作禁止在主线程外执行——后台线程 AppKit 窗口布局会触发 CoreAutoLayout 断言直接 abort（2026-11-13 崩溃实测）。弹出的窗口（设置/添加/修改/配对/安装）一律在主显示器居中并置顶显示（occlusion 登记处 orderFrontRegardless 对冲）。按屏幕组织信息时以屏幕为单位分组、内部以 slotID 为键、显示用屏幕名。叙述性文本含多条目时换行排版（不内联拼接）；按钮布局左右居中或靠右。
 
 ## 项目一句话
 
@@ -31,7 +31,7 @@ MoonRise：菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏�
 
 ## 验证
 
-swift build && swift test（123 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断页）核对（含捕获权限日志推断）。
+swift build && swift test（123 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断 / 关于页）核对（含捕获权限日志推断）。
 
 构建与错误处理：改动视图（SwiftUI）后用 XcodeBuildMCP 工具触发构建验证；编译失败时先读编译诊断、只修诊断指向的问题，再排查其它文件。
 
