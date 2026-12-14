@@ -2,6 +2,8 @@
 
 ## Next
 
+## 0.4.0 - 20261214
+
 - feat: 推送 v* tag 时由 GitHub Actions 构建 Universal App 并以固定自签名发布 Release
   - 新增 scripts/package-app.sh 作为本机安装与 CI 共用的 App 组装入口，版本元数据迁到 assets/Info.plist
   - 本机安装与发行版共用自签身份 MoonRiseSelfSign，两侧切换不改变 TCC 授权
