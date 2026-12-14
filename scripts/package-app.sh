@@ -17,7 +17,7 @@ ARCH_FLAGS=""
 if [ "$MODE" = "--universal" ]; then
   ARCH_FLAGS="--arch arm64 --arch x86_64"
 elif [ "$MODE" != "native" ]; then
-  echo "❌ 未知构建模式：$MODE（可选 native / --universal）"
+  echo "❌ 未知构建模式：${MODE}（可选 native / --universal）"
   exit 2
 fi
 

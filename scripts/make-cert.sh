@@ -16,7 +16,7 @@ CERT_NAME="MoonRiseSelfSign"
 CERT_PEM="$CERT_DIR/${CERT_NAME}.cert.pem"
 
 if [ "${1:-}" = "--trust" ]; then
-  [ -f "$CERT_PEM" ] || { echo "❌ 未找到 $CERT_PEM，先不带参数运行一次"; exit 1; }
+  [ -f "$CERT_PEM" ] || { echo "❌ 未找到 ${CERT_PEM}，先不带参数运行一次"; exit 1; }
   # 用户域信任设置：可能弹出系统确认框，点击"始终信任"
   # （若仍报 invalid parameters，用系统域：sudo security add-trusted-cert -d -r trustRoot "$CERT_PEM"）
   security add-trusted-cert -r trustRoot "$CERT_PEM"
