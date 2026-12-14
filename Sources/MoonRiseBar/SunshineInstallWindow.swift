@@ -76,6 +76,7 @@ struct SunshineInstallWindowRootView: View {
         .frame(width: 480)
         .navigationTitle(model.sunshineReady ? "更新 Sunshine" : "安装 Sunshine")
         .onAppear { anchorSelectionIfNeeded() }
+        .background(SceneWindowProbe(role: .install))
     }
 
     // MARK: - 进度区（固定占位，窗口尺寸中途不变）

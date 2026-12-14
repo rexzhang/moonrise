@@ -76,7 +76,7 @@ struct MoonRiseApp: App {
         case .starting:
             Text("启动中…")
         case .locked:
-            SettingsMenuItem(title: "Sunshine 未就绪 — 点击设置", page: .sunshine)
+            SettingsMenuButton(title: "Sunshine 未就绪 — 点击设置", page: .sunshine)
         case .running:
             Text(aggregateText)
         case .degraded(let message):
@@ -93,11 +93,9 @@ struct MoonRiseApp: App {
             .disabled(panel.busy || panel.phase == .locked)
         }
         Divider()
-        SettingsLink {
-            Label("设置…", systemImage: "gearshape")
-        }
+        SettingsMenuButton(title: "设置…", systemImage: "gearshape")
         Divider()
-        SettingsMenuItem(title: "关于 MoonRise", page: .about)
+        SettingsMenuButton(title: "关于 MoonRise", page: .about)
         Divider()
         Button("退出") {
             NSApp.terminate(nil)
@@ -118,15 +116,24 @@ struct MoonRiseApp: App {
 /// 菜单项：打开设置窗口并直达指定页。
 /// 打开动作走 SwiftUI `openSettings`（macOS 14+ 场景动作）——菜单跟踪期间
 /// `NSApp.sendAction(showSettingsWindow:)` 会派发成功却不真正开窗。
-private struct SettingsMenuItem: View {
+/// 菜单项：统一走 SettingsCoordinator 的打开/唤起请求；需要新开场景时才调用 openSettings。
+private struct SettingsMenuButton: View {
     let title: String
-    let page: SettingsPage
+    var page: SettingsPage?
+    var systemImage: String?
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        Button(title) {
-            SettingsCoordinator.shared.prepareSettingsScene(page: page)
-            openSettings()
+        Button {
+            if !SettingsCoordinator.shared.beginOpenSettings(page: page) {
+                openSettings()
+            }
+        } label: {
+            if let systemImage {
+                Label(title, systemImage: systemImage)
+            } else {
+                Text(title)
+            }
         }
     }
 }
@@ -139,35 +146,38 @@ struct EditWindowRootView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        if let slotID, let display = model.displays.first(where: { $0.id == slotID }) {
-            ScreenEditView(
-                mode: .edit(display),
-                streaming: model.summary(for: display.id)?.state == .streaming,
-                others: model.displays.filter { $0.id != display.id },
-                onApply: { candidate, reportError in
-                    model.callbacks.applyEdit?(candidate) { errorMessage in
-                        if let errorMessage {
-                            reportError(errorMessage)
-                        } else {
-                            dismiss()
+        Group {
+            if let slotID, let display = model.displays.first(where: { $0.id == slotID }) {
+                ScreenEditView(
+                    mode: .edit(display),
+                    streaming: model.summary(for: display.id)?.state == .streaming,
+                    others: model.displays.filter { $0.id != display.id },
+                    onApply: { candidate, reportError in
+                        model.callbacks.applyEdit?(candidate) { errorMessage in
+                            if let errorMessage {
+                                reportError(errorMessage)
+                            } else {
+                                dismiss()
+                            }
                         }
+                    },
+                    onClose: { dismiss() })
+                    .navigationTitle("修改屏幕 — \(display.name)")
+                    .onChange(of: model.displays.map(\.id)) { _, ids in
+                        // 屏幕被删除：编辑窗口随之关闭（原 closeEdit 语义）
+                        if !ids.contains(slotID) { dismiss() }
                     }
-                },
-                onClose: { dismiss() })
-                .navigationTitle("修改屏幕 — \(display.name)")
-                .onChange(of: model.displays.map(\.id)) { _, ids in
-                    // 屏幕被删除：编辑窗口随之关闭（原 closeEdit 语义）
-                    if !ids.contains(slotID) { dismiss() }
+            } else {
+                VStack(spacing: 10) {
+                    Text("该屏幕不存在或已被删除")
+                        .foregroundStyle(.secondary)
+                    Button("关闭") { dismiss() }
                 }
-        } else {
-            VStack(spacing: 10) {
-                Text("该屏幕不存在或已被删除")
-                    .foregroundStyle(.secondary)
-                Button("关闭") { dismiss() }
+                .padding(20)
+                .frame(width: 280)
             }
-            .padding(20)
-            .frame(width: 280)
         }
+        .background(SceneWindowProbe(role: .edit(slotID)))
     }
 }
 
@@ -179,37 +189,40 @@ struct PairingWindowRootView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        if let slotID, let display = model.displays.first(where: { $0.id == slotID }) {
-            if let port = display.sunshinePort {
-                PairingView(
-                    slotID: display.id,
-                    screenName: display.name,
-                    webPort: InstanceWebAPI.webPort(base: port),
-                    port: port,
-                    lanAddresses: model.lanAddresses,
-                    certURL: InstanceConf.credentialsDirectory(for: display.id)
-                        .appendingPathComponent("cacert.pem"),
-                    credentialsURL: InstanceWebAPI.webUICredentialsURL(for: display.id),
-                    onClose: { dismiss() })
-                    .navigationTitle("配对 — \(display.name)")
+        Group {
+            if let slotID, let display = model.displays.first(where: { $0.id == slotID }) {
+                if let port = display.sunshinePort {
+                    PairingView(
+                        slotID: display.id,
+                        screenName: display.name,
+                        webPort: InstanceWebAPI.webPort(base: port),
+                        port: port,
+                        lanAddresses: model.lanAddresses,
+                        certURL: InstanceConf.credentialsDirectory(for: display.id)
+                            .appendingPathComponent("cacert.pem"),
+                        credentialsURL: InstanceWebAPI.webUICredentialsURL(for: display.id),
+                        onClose: { dismiss() })
+                        .navigationTitle("配对 — \(display.name)")
+                } else {
+                    VStack(spacing: 10) {
+                        Text("该屏尚未分配实例端口（暂不可配对）")
+                            .foregroundStyle(.secondary)
+                        Button("关闭") { dismiss() }
+                    }
+                    .padding(20)
+                    .frame(width: 280)
+                }
             } else {
                 VStack(spacing: 10) {
-                    Text("该屏尚未分配实例端口（暂不可配对）")
+                    Text("该屏幕不存在或已被删除")
                         .foregroundStyle(.secondary)
                     Button("关闭") { dismiss() }
                 }
                 .padding(20)
                 .frame(width: 280)
             }
-        } else {
-            VStack(spacing: 10) {
-                Text("该屏幕不存在或已被删除")
-                    .foregroundStyle(.secondary)
-                Button("关闭") { dismiss() }
-            }
-            .padding(20)
-            .frame(width: 280)
         }
+        .background(SceneWindowProbe(role: .pairing(slotID)))
     }
 }
 
@@ -235,5 +248,6 @@ struct AddWindowRootView: View {
             },
             onClose: { dismiss() })
             .navigationTitle("添加屏幕")
+            .background(SceneWindowProbe(role: .add))
     }
 }

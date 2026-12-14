@@ -43,6 +43,45 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
 }
 
+/// 场景窗口角色：由各 SwiftUI 场景根部的探针显式声明，协调器据此登记真实 NSWindow。
+enum SceneWindowRole: Hashable {
+    case settings
+    case edit(UUID?)
+    case pairing(UUID?)
+    case add
+    case install
+}
+
+/// 无界面探针：视图进入窗口时把宿主 NSWindow 交给 SettingsCoordinator 登记。
+/// 不读标题、不改 SwiftUI 的窗口标识或 delegate，也不依赖 occlusion 可见性。
+struct SceneWindowProbe: NSViewRepresentable {
+    let role: SceneWindowRole
+
+    func makeNSView(context: Context) -> SceneWindowProbeView {
+        let view = SceneWindowProbeView()
+        view.role = role
+        return view
+    }
+
+    func updateNSView(_ nsView: SceneWindowProbeView, context: Context) {
+        guard nsView.role != role else { return }
+        nsView.role = role
+        if let window = nsView.window {
+            SettingsCoordinator.shared.registerSceneWindow(window, role: role)
+        }
+    }
+}
+
+final class SceneWindowProbeView: NSView {
+    var role: SceneWindowRole = .settings
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        SettingsCoordinator.shared.registerSceneWindow(window, role: role)
+    }
+}
+
 // MARK: - 行内动作接线（AppController 组装）
 
 /// 零参主线程完成回调（任务完成后回到主 actor 执行）。
@@ -262,16 +301,33 @@ final class SettingsModel: ObservableObject {
 final class SettingsCoordinator {
     static let shared = SettingsCoordinator()
     let model = SettingsModel()
+
+    /// 场景根探针登记的窗口；按 NSWindow 对象身份去重，弱持有。
+    private struct SceneRegistration {
+        weak var window: NSWindow?
+        let role: SceneWindowRole
+    }
+
+    /// 一次显式打开请求：合并连点，带来源与截止时间，避免迟到回调抢焦点。
+    private struct OpenRequest {
+        let id: UUID
+        let page: SettingsPage?
+        let sourceAppPID: pid_t?
+        let deadline: Date
+        var didRaise: Bool
+        var succeeded: Bool
+    }
+
     private weak var settingsWindow: NSWindow?
+    private var settingsClosed = true
+    private var registrations: [ObjectIdentifier: SceneRegistration] = [:]
+    private var openRequest: OpenRequest?
+    private var openWorkItems: [DispatchWorkItem] = []
+    private var appIsRegular = false
     /// nonisolated(unsafe)：仅 deinit（非隔离）读取以移除观察者，写入全部在主 actor。
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private var heightCancellables: Set<AnyCancellable> = []
-    /// 待直达页：场景窗口有 tab 记忆恢复，页赋值须等窗口出现后（恢复之后）才生效。
-    private var pendingPage: SettingsPage?
-    /// 置顶任务（激活重试 + 延迟重申，可取消；层级在窗口成为 key 后恢复常态）。
-    private var frontRestoreItems: [DispatchWorkItem] = []
-    /// 设置窗口出现（登记）时的钩子：AppController 在此刷新回调接线与页面数据
-    /// （SettingsLink 直接开窗不经过 showSettings，模型刷新挂此钩子）。
+    /// 设置窗口出现（登记）时的钩子：AppController 在此刷新回调接线与页面数据。
     var onSettingsShown: (() -> Void)?
 
     private init() {
@@ -284,29 +340,13 @@ final class SettingsCoordinator {
                 }
             }
             .store(in: &heightCancellables)
-        // 场景窗口可见时登记：SwiftUI 场景窗口自带 identifier，不能靠 nil 判定——
-        // 设置窗口未在显示时，首个新出现且未带 moonrise. 标识的 titled 窗口即设置窗口；
-        // 其余窗口归为场景子窗口（已登记的不重复处理）。
-        observeWindow(NSWindow.didChangeOcclusionStateNotification) { [weak self] window in
-            self?.handleOcclusionChange(window)
-        }
-        // 项目 UI 标准：窗口尺寸变化（内容驱动）后自动居中（用户改宽的设置窗口不干预）。
+        // 窗口尺寸变化（内容驱动）后自动居中（用户改宽的设置窗口不干预）。
         observeWindow(NSWindow.didResizeNotification) { [weak self] window in
             self?.handleWindowResize(window)
         }
-        // 窗口成为 key 后立即恢复常态层级（置顶提升的提前收尾）
-        observeWindow(NSWindow.didBecomeKeyNotification) { [weak self] window in
-            self?.handleWindowBecomeKey(window)
-        }
         // 最后一个 MoonRise 窗口关闭 → 回到纯菜单栏形态（.accessory）。
         observeWindow(NSWindow.willCloseNotification) { [weak self] window in
-            // willClose 时窗口仍标记可见——异步等关闭完成后检查
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.updateActivationPolicy(excluding: window)
-                }
-            }
+            self?.handleWindowWillClose(window)
         }
     }
 
@@ -327,119 +367,264 @@ final class SettingsCoordinator {
         })
     }
 
-    /// occlusion 登记与场景子窗识别（主线程；见 init 注册处）。
-    private func handleOcclusionChange(_ window: NSWindow?) {
-        guard let window,
-              window.occlusionState.contains(.visible),
-              window.styleMask.contains(.titled) else { return }
-        if window !== settingsWindow, settingsWindow?.isVisible != true,
-           window.identifier?.rawValue != "moonrise.scene" {
-            window.identifier = NSUserInterfaceItemIdentifier("moonrise.settings")
+    // MARK: - 场景窗口登记
+
+    /// SwiftUI 场景根部的探针在视图进入窗口后调用；只按显式角色与对象身份登记。
+    func registerSceneWindow(_ window: NSWindow, role: SceneWindowRole) {
+        let key = ObjectIdentifier(window)
+        if let existing = registrations[key], existing.role == role { return }
+        registrations[key] = SceneRegistration(window: window, role: role)
+        switch role {
+        case .settings:
+            let wasClosed = settingsClosed || settingsWindow !== window
             settingsWindow = window
+            settingsClosed = false
             centerOnMainScreen(window)
             syncSettingsWindowSize()
-            onSettingsShown?()
-            raiseToFront(window)
-            applyPendingPage()
-            return
-        }
-        if window === settingsWindow {
-            // 关闭后复用的同一窗口重新可见：同样要兑现直达页
-            applyPendingPage()
-            return
-        }
-        if window.identifier?.rawValue.hasPrefix("moonrise.") != true {
-            window.identifier = NSUserInterfaceItemIdentifier("moonrise.scene")
-            centerOnMainScreen(window)
-            // 子窗前置时设置窗回常态层级，避免浮层压住子窗
-            settingsWindow?.level = .normal
-            raiseToFront(window)
-        }
-    }
-
-    /// 兑现直达页：场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——0.4s 后补一次。
-    private func applyPendingPage() {
-        guard let page = pendingPage else { return }
-        pendingPage = nil
-        model.page = page
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.model.page = page
-        }
-    }
-
-    /// 窗口尺寸变化（内容驱动）后自动居中。
-    private func handleWindowResize(_ window: NSWindow?) {
-        guard let window,
-              window.identifier?.rawValue.hasPrefix("moonrise.") == true,
-              window.isVisible else { return }
-        if window === settingsWindow, abs(window.frame.width - 780) > 1 { return }
-        centerOnMainScreen(window)
-    }
-
-    /// 窗口成为 key 后恢复常态层级（置顶提升的提前收尾）。
-    private func handleWindowBecomeKey(_ window: NSWindow?) {
-        guard let window,
-              window.identifier?.rawValue.hasPrefix("moonrise.") == true else { return }
-        window.level = .normal
-    }
-
-    deinit {
-        observers.forEach { NotificationCenter.default.removeObserver($0) }
-    }
-
-    /// 打开即置顶：转正激活 + 强制置前 + 提升层级（对冲场景装配期的系统重排）。
-    /// 激活许可存在竞态（accessory → regular 刚切换、其他 App 持有激活）：
-    /// 0/0.15/0.45s 三轮重试，未 active 时同时调用新旧激活 API；
-    /// 层级保持 floating 直到窗口成为 key（didBecomeKey 恢复 .normal）——
-    /// 激活失败时窗口不会被常规窗口埋掉，用户点击窗口即激活并归位。
-    private func raiseToFront(_ window: NSWindow) {
-        NSApp.setActivationPolicy(.regular)
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
-        window.level = .floating
-        frontRestoreItems.forEach { $0.cancel() }
-        frontRestoreItems.removeAll()
-        for delay in [0, 0.15, 0.45] {
-            let item = DispatchWorkItem { [weak window] in
-                guard let window, window.isVisible else { return }
-                if NSApp.isActive {
-                    window.makeKeyAndOrderFront(nil)
-                    return
-                }
-                if #available(macOS 14.0, *) {
-                    NSApp.activate()
-                }
-                NSApp.activate(ignoringOtherApps: true)
-                window.orderFrontRegardless()
-                window.makeKeyAndOrderFront(nil)
+            if wasClosed {
+                onSettingsShown?()
             }
-            frontRestoreItems.append(item)
+            if openRequest != nil {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window else { return }
+                    self.fulfillOpenRequest(window: window)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, window.isVisible else { return }
+                    self.raiseSettingsWindow(window, requestID: nil)
+                }
+            }
+        default:
+            centerOnMainScreen(window)
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, window.isVisible else { return }
+                self.bringChildToFront(window)
+            }
+        }
+    }
+
+    // MARK: - 打开请求
+
+    /// 菜单入口调用：返回 true 表示已登记的设置窗口已接手本次请求（调用方不要再开场景）。
+    @discardableResult
+    func beginOpenSettings(page: SettingsPage?) -> Bool {
+        startOpenRequest(page: page)
+        if let window = settingsWindow, !settingsClosed,
+           window.isVisible || window.isMiniaturized {
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window else { return }
+                self.fulfillOpenRequest(window: window)
+            }
+            return true
+        }
+        setAppRegular()
+        scheduleWindowAppearanceCheck()
+        return false
+    }
+
+    /// 启动阶段无菜单环境的自动打开；沿用场景选择器兼容路径。
+    func showSettings(page: SettingsPage? = nil) {
+        if beginOpenSettings(page: page) { return }
+        openSettingsScene()
+    }
+
+    private func startOpenRequest(page: SettingsPage?) {
+        cancelOpenRequest()
+        let request = OpenRequest(
+            id: UUID(),
+            page: page,
+            sourceAppPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            deadline: Date().addingTimeInterval(2),
+            didRaise: false,
+            succeeded: false
+        )
+        openRequest = request
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.openRequest?.id == request.id else { return }
+            self.abandonOpenRequest()
+        }
+        openWorkItems.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
+    }
+
+    private func cancelOpenRequest() {
+        openWorkItems.forEach { $0.cancel() }
+        openWorkItems.removeAll()
+        openRequest = nil
+    }
+
+    /// 结束本次请求并复核激活策略；用于放弃、超时与失败路径。
+    private func abandonOpenRequest() {
+        cancelOpenRequest()
+        updateActivationPolicy()
+    }
+
+    private func fulfillOpenRequest(window: NSWindow) {
+        guard var request = openRequest else { return }
+        guard !settingsClosed, Date() < request.deadline else {
+            abandonOpenRequest()
+            return
+        }
+        guard !request.didRaise else { return }
+        request.didRaise = true
+        openRequest = request
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        if let page = request.page {
+            model.page = page
+            let requestID = request.id
+            // 场景 tab 记忆恢复晚于窗口出现时会在恢复时覆盖 selection——0.4s 后补一次。
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.openRequest?.id == requestID, !self.settingsClosed else { return }
+                self.model.page = page
+            }
+            openWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+        }
+        raiseSettingsWindow(window, requestID: request.id)
+    }
+
+    /// 开窗动作可能在场景窗口出现前返回；有限检查一次，避免依赖 occlusion 或视图重挂载。
+    private func scheduleWindowAppearanceCheck() {
+        guard let requestID = openRequest?.id else { return }
+        for delay in [0.1, 0.35] {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.openRequest?.id == requestID else { return }
+                guard let window = self.settingsWindow, window.isVisible else { return }
+                if self.settingsClosed {
+                    self.settingsClosed = false
+                    let key = ObjectIdentifier(window)
+                    if self.registrations[key] == nil {
+                        self.registrations[key] = SceneRegistration(window: window, role: .settings)
+                    }
+                    self.onSettingsShown?()
+                }
+                self.fulfillOpenRequest(window: window)
+            }
+            openWorkItems.append(item)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
-    func showSettings(page: SettingsPage? = nil) {
-        NSApp.setActivationPolicy(.regular)
-        if let settingsWindow, settingsWindow.isVisible {
-            if let page {
-                model.page = page
-            }
-            raiseToFront(settingsWindow)
-            return
+    // MARK: - 置前
+
+    private func raiseSettingsWindow(_ window: NSWindow, requestID: UUID?) {
+        setAppRegular()
+        if requestID != nil {
+            window.collectionBehavior.insert(.fullScreenAuxiliary)
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            window.orderFrontRegardless()
+        } else if !window.isVisible {
+            window.orderFrontRegardless()
         }
-        pendingPage = page
-        openSettingsScene()
+        if !NSApp.isActive {
+            // 协作式激活只保证请求；菜单栏附件态弹出时保留旧 API 作为补救。
+            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        window.makeKeyAndOrderFront(nil)
+        guard let requestID else { return }
+        if NSApp.isActive, window.isKeyWindow {
+            openRequest?.succeeded = true
+        }
+        scheduleOpenRetry(requestID: requestID, window: window)
     }
 
-    /// 菜单项经 SwiftUI `openSettings` 动作打开设置场景前的登记：记录直达页并置前。
-    /// 场景打开本身交给 openSettings（菜单跟踪期间 sendAction 不可靠，见 openSettingsScene）。
-    func prepareSettingsScene(page: SettingsPage) {
-        if let settingsWindow, settingsWindow.isVisible {
-            model.page = page
-            raiseToFront(settingsWindow)
-        } else {
-            pendingPage = page
+    private func scheduleOpenRetry(requestID: UUID, window: NSWindow) {
+        for delay in [0.15, 0.6] {
+        let item = DispatchWorkItem { [weak self, weak window] in
+            guard let self, let window, self.openRequest?.id == requestID else { return }
+            guard let request = self.openRequest, Date() < request.deadline else {
+                self.abandonOpenRequest()
+                return
+            }
+            if request.succeeded { return }
+            if NSApp.isActive, window.isKeyWindow {
+                self.openRequest?.succeeded = true
+                return
+            }
+            // 用户已聚焦另一个已登记的 MoonRise 窗口：放弃本次抢焦点。
+            if let key = NSApp.keyWindow, key !== window,
+               self.registrations[ObjectIdentifier(key)] != nil {
+                self.abandonOpenRequest()
+                return
+            }
+            // 前台 App 从发起请求时的来源切到另一个第三方 App：放弃。
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != getpid(),
+               let source = request.sourceAppPID,
+               front.processIdentifier != source {
+                self.abandonOpenRequest()
+                return
+            }
+            if !NSApp.isActive {
+                NSApp.activate()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !window.isVisible {
+                window.orderFrontRegardless()
+            }
+            window.makeKeyAndOrderFront(nil)
         }
+        openWorkItems.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func bringChildToFront(_ window: NSWindow) {
+        setAppRegular()
+        if !window.isVisible {
+            window.orderFrontRegardless()
+        }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - 激活策略
+
+    private func setAppRegular() {
+        guard !appIsRegular else { return }
+        NSApp.setActivationPolicy(.regular)
+        appIsRegular = NSApp.activationPolicy() == .regular
+    }
+
+    private func setAppAccessory() {
+        guard appIsRegular else { return }
+        NSApp.setActivationPolicy(.accessory)
+        // macOS 27 运行时切回附件不再移除 Dock 图标——用 TransformProcessType 强制 Dock 刷新
+        var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(getpid()))
+        TransformProcessType(&psn, ProcessApplicationTransformState(kProcessTransformToUIElementApplication))
+        appIsRegular = false
+    }
+
+    // MARK: - 窗口事件
+
+    private func handleWindowResize(_ window: NSWindow?) {
+        guard let window,
+              let registration = registrations[ObjectIdentifier(window)],
+              window.isVisible else { return }
+        if registration.role == .settings, abs(window.frame.width - 780) > 1 { return }
+        centerOnMainScreen(window)
+    }
+
+    private func handleWindowWillClose(_ window: NSWindow?) {
+        guard let window else { return }
+        if window === settingsWindow {
+            settingsClosed = true
+            cancelOpenRequest()
+        }
+        registrations.removeValue(forKey: ObjectIdentifier(window))
+        // willClose 时窗口仍标记可见——异步等关闭完成后检查
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.updateActivationPolicy(excluding: window)
+            }
+        }
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     /// 设置窗口尺寸 = 设计定宽 780 + 当前页实测高（+ 标题栏与工具栏 tab 条 80），钳制后居中。
@@ -460,7 +645,7 @@ final class SettingsCoordinator {
 
     /// 打开 Settings 场景窗口：SwiftUI 把打开命令挂在其自动安装的主菜单命令上
     /// （macOS 14 起为 showSettingsWindow:，13 为 showPreferencesWindow:——双选择器尝试，
-    /// 再退主菜单扫描）。
+    /// 再退主菜单扫描）。仅用于启动阶段无菜单环境；菜单路径使用 openSettings。
     private func openSettingsScene() {
         let actions = [Selector(("showSettingsWindow:")), Selector(("showPreferencesWindow:"))]
         for action in actions where NSApp.sendAction(action, to: nil, from: nil) {
@@ -485,22 +670,17 @@ final class SettingsCoordinator {
         return NSApp.mainMenu.flatMap { walk($0) }
     }
 
-    /// 任一 MoonRise 窗口可见期间保持常规 App 形态，全部关闭后回到纯菜单栏形态。
+    /// 任一已登记窗口可见期间保持常规 App 形态，全部关闭后回到纯菜单栏形态。
     private func updateActivationPolicy(excluding closing: NSWindow? = nil) {
-        let anyVisible = NSApp.windows.contains { window in
-            window !== closing
-                && window.isVisible
-                && window.identifier?.rawValue.hasPrefix("moonrise.") == true
-        }
+        guard openRequest == nil else { return }
+        let anyVisible = registrations.values.contains { registration in
+            guard let window = registration.window, window !== closing else { return false }
+            return window.isVisible
+        } || (settingsWindow?.isVisible == true && settingsWindow !== closing)
         if !anyVisible {
-            NSApp.setActivationPolicy(.accessory)
-            // macOS 27 运行时切回附件不再移除 Dock 图标——用 TransformProcessType 强制 Dock 刷新
-            var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(getpid()))
-            TransformProcessType(&psn, ProcessApplicationTransformState(kProcessTransformToUIElementApplication))
+            setAppAccessory()
         }
     }
-
-    // 修改 / 添加 / 配对窗口由 MoonRiseApp.swift 的 WindowGroup / Window 场景承载。
 }
 
 // MARK: - 布局助手
@@ -547,6 +727,7 @@ struct SettingsRootView: View {
     var body: some View {
         tabs
             .frame(width: 780, height: framedHeight)
+            .background(SceneWindowProbe(role: .settings))
     }
 
     /// 页高钳制：下限 120 只防首次测量前的塌缩；常规高度跟随各页实测内容，
