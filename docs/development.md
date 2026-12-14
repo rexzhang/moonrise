@@ -4,9 +4,11 @@
 
 ```bash
 swift build                   # 构建
-swift test                    # 单测（123 项：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）
+swift test                    # 单测（124 项：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本、配对状态防覆盖、默认屏幕选择重置、非受管进程分类与结束、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）
 bash scripts/install-app.sh   # 签名并安装为 /Applications/MoonRise.app
-bash scripts/make-cert.sh --trust   # 一次性：生成自签代码签名证书（弹框点"始终信任"）
+bash scripts/package-app.sh /tmp/stage [--universal]   # 只组装 App 到暂存目录（不签名、不安装）
+bash scripts/make-cert.sh          # 一次性：生成自签代码签名证书 MoonRiseSelfSign
+bash scripts/make-cert.sh --trust  # 一次性：应用用户域信任（弹框点"始终信任"）
 ```
 
 ### App 图标更新
@@ -36,6 +38,9 @@ bash scripts/install-app.sh
   - Support/：Fnv1a、Log、Paths
 - Sources/MoonRiseBar：菜单栏 App（MoonRiseApp @main 场景定义、AppController 相位与编排、DisplayOrchestrator 建屏与收敛执行、SettingsWindow 设置六页 + 修改/添加视图、PairingWindow、ScreenEditWindow、DiagnosticsWindow 诊断检查模型、BrandGlyph、ListContentSizeKey）
 - Tests/MoonRiseCoreTests：核心库单测
+- assets/：Info.plist（版本号与构建号单一来源）、brand/（图标源与 iconset）
+- scripts/：make-cert.sh（自签身份）、package-app.sh（App 组装，本机与 CI 共用）、install-app.sh（本机签名安装）、logo_process.py（图标生成）
+- .github/workflows/release.yml：v* tag 触发的构建、自签名与 GitHub Release 发布
 - AGENTS.md：AI 编码代理的项目规则（硬约束清单，改动 VirtualDisplay 层前必读）
 - Plans/implementation-plan.md：设计决策与实测结论记录；Plans/multi-display-spike.md：多屏与多实例实测报告
 
@@ -142,7 +147,7 @@ MoonRise 需要两项权限，授权对象都是 MoonRise 自身（com.rexzhang.
 机制要点：
 
 - TCC 条目注册必须由 MoonRise 本进程调用官方 API（CGRequestScreenCaptureAccess / AXIsProcessTrustedWithOptions）完成：子进程触发的检查只弹窗、不写系统设置条目。
-- 授权持久化依赖稳定签名：ad-hoc 签名每次重建 cdhash 变化，tccd 拒绝持久化授权 → 必须用 MoonRiseDev 自签证书（或 Developer ID）签名。
+- 授权持久化依赖稳定签名：ad-hoc 签名每次重建 cdhash 变化，tccd 拒绝持久化授权 → 必须用 MoonRiseSelfSign 自签证书（或 Developer ID）签名。
 - 实测参考：Duet（com.kairos.duetMac）走 kTCCServiceRemoteDesktop（无 ScreenCapture 条目）也可捕获；MoonRise 授权后若仍有问题可研究该路径。
 
 ### 私有 API 调用序列
@@ -153,11 +158,54 @@ MoonRise 需要两项权限，授权对象都是 MoonRise 自身（com.rexzhang.
 
 ## 签名阶梯
 
-install-app.sh 自动按优先级选择签名身份：Developer ID（付费开发者账号，最耐久且可分发）> MoonRiseDev 自签（本机稳定，免费）> ad-hoc（仅临时，TCC 授权不持久）。
+install-app.sh 自动按优先级选择签名身份：Developer ID（付费开发者账号，最耐久且可分发）> MoonRiseSelfSign 自签（本机与发行共用，免费）> ad-hoc（仅临时，TCC 授权不持久）。
 
-- 生成 MoonRiseDev：bash scripts/make-cert.sh --trust（一次性机器配置）
+- 生成 MoonRiseSelfSign：bash scripts/make-cert.sh 后 bash scripts/make-cert.sh --trust（一次性机器配置）
 - 证书/私钥在登录钥匙串，证书副本在 ~/.config/moonrise/certs/
+- 同一身份同时用于本机安装与 GitHub Actions 发布：源码安装与下载版之间切换不改变 TCC 授权锚点
 - 切换到 Developer ID 后：TCC 授权锚点变化，需要重新授权一次；此后随 TeamID 稳定
+
+## 发布流水线（GitHub Actions）
+
+`on.push.tags: ['v*']` 触发 `.github/workflows/release.yml`：在 `macos-26` 上跑单测、组装 Universal App、以固定自签名签署，再把 ZIP 与 `.sha256` 发布到该 tag 的 GitHub Release。发布前对解包产物断言签名身份、Bundle ID、版本与双架构，校验 SHA-256 并核对草稿资产后才转正。分支 push 与 PR 不发版；tag 删除事件跳过。
+
+版本与构建号单一来源 = `assets/Info.plist`（本机安装与 CI 共用 `scripts/package-app.sh`）。tag 必须指向 `main` 历史中的提交，且等于 `v` + `CFBundleShortVersionString`（当前约定 `vX.Y.Z`），否则工作流失败且不发布。`LSMinimumSystemVersion` 与 `Package.swift` 的 macOS 14 一致。
+
+签名要点：
+
+- 本机安装与发行版共用 `MoonRiseSelfSign` 自签身份（`scripts/make-cert.sh` 生成）：同一证书跨重建、跨源码安装与下载版保持签名身份，TCC 授权连续。
+- CI 只在签名步骤导入凭据：GitHub `release` Environment 的 secrets `MACOS_SIGNING_P12_BASE64`、`MACOS_SIGNING_P12_PASSPHRASE`，变量 `MACOS_SIGNING_CERT_SHA256`。私钥、P12、口令不进仓库与日志。
+- 该私钥同时存在于本机登录钥匙串与 GitHub secrets：本机或 CI 任一侧泄露即等于签名身份泄露；轮换必须两侧同步更换，并会触发一次 TCC 重新授权。
+- 身份按固定 SHA-256 指纹校验后以证书 SHA-1 精确选择；缺 secret、指纹不符、签名失败一律失败，不回退 ad-hoc。
+- 自签证书在临时钥匙串中默认不受信任，`find-identity -v` 不列出；流水线用不带 `-v` 的匹配列表取身份，并用 `codesign --keychain` 限定钥匙串，不改系统信任设置与钥匙串搜索列表。
+- 发布 job 与签名隔离，只持有 `contents: write`；`gh release create --verify-tag --draft` 上传资产后再转正，已存在 Release 时失败而不覆盖。
+
+一次性配置（维护者）：
+
+```bash
+# 1. 本机生成并信任自签身份（CN 固定 MoonRiseSelfSign；10 年有效）
+bash scripts/make-cert.sh
+bash scripts/make-cert.sh --trust
+
+# 2. 导出身份为加密 PKCS#12（钥匙串访问：我的证书 → MoonRiseSelfSign → 导出；
+#    或 CLI security export 交互输入导出密码），保留离线加密备份
+security export -t identities -f pkcs12 -k ~/Library/Keychains/login.keychain-db -o MoonRiseSelfSign.p12
+base64 -i MoonRiseSelfSign.p12 | pbcopy   # 存入 secret MACOS_SIGNING_P12_BASE64
+
+# 3. 证书指纹（与导出时的私钥一致）
+security find-certificate -c MoonRiseSelfSign -p | openssl x509 -noout -fingerprint -sha256
+# 输出存入变量 MACOS_SIGNING_CERT_SHA256（去冒号，大小写不敏感）
+```
+
+随后在仓库 Settings → Environments 创建 `release`：添加上述 secrets/variables（P12 的导出密码即 `MACOS_SIGNING_P12_PASSPHRASE`），部署规则只允许 `v*` tag；再用 tag 规则限制谁能创建或更新 `v*`。P12 加密备份离线保存。
+
+故障处理：
+
+- 构建、签名或往返校验失败不产生发布，按日志修复后 `gh run rerun <run-id>`。签名失败常见原因：缺 secrets、P12 口令错误、`MACOS_SIGNING_CERT_SHA256` 与证书不符。
+- 发布 job 在资产上传后、转正前中断会留下草稿：核对资产后 `gh release edit <tag> --draft=false` 发布；要重跑则先 `gh release delete <tag> --yes` 删除草稿（工作流遇已存在 Release 会失败且不覆盖）。
+- tag 与版本不一致时工作流在第一步失败：修正 `assets/Info.plist` 版本并重新走 bump 流程后再推新 tag，不移动已推送的 tag。
+
+边界：自签不是 Developer ID，也没有 Apple 公证；下载包在默认 Gatekeeper 下可能被拦截，需右键「打开」或去隔离属性，文档不要求关闭系统安全功能。与源码安装共用同一身份，因此两侧切换不需要重新授权；改用 Developer ID 或更换证书时才会改变 TCC 授权锚点。
 
 ## 约束与注意
 

@@ -6,17 +6,31 @@
 
 ## 系统要求
 
-- host（本机 Mac）：macOS 14+（实测 macOS 27），Apple Silicon / Intel；需 Xcode 命令行工具（swift build）
+- host（本机 Mac）：macOS 14+（实测 macOS 27），Apple Silicon / Intel；源码安装需 Xcode 命令行工具（swift build）
 - Moon（客户端 Mac）：安装 Moonlight 客户端，macOS 推荐 Moonlight macOS Enhanced（原生客户端，见「Moon 端」），moonlight-qt 亦可用
 - 网络：同一局域网；2560×1600@60 H.264 约需 60 Mbps，5GHz Wi-Fi 起步，有线更佳
 - 如安装了 Duet Display：先禁用其虚拟屏（iPad 等其他用途不受影响）
 
 ## 安装（host 端）
 
+两种方式：下载 GitHub Releases 发行版，或从源码编译安装。安装与升级前先退出正在运行的 MoonRise（菜单栏「退出」）。
+
+### 方式一：GitHub Releases 下载
+
+1. 在 Releases 页下载 `MoonRise-vX.Y.Z-macOS-universal.zip` 与同名 `.sha256`（放同一目录）。
+2. 校验：`shasum -a 256 -c MoonRise-vX.Y.Z-macOS-universal.zip.sha256`。
+3. 解压得到 MoonRise.app，拖入 /Applications（或 `ditto -x -k MoonRise-vX.Y.Z-macOS-universal.zip /Applications`）。
+4. 首次打开被 Gatekeeper 拦截时：右键 App 选「打开」；仍不行执行 `xattr -dr com.apple.quarantine /Applications/MoonRise.app`。
+
+发行版由 CI 用与本机安装相同的固定自签名 `MoonRiseSelfSign` 签署，不是 Apple 公证应用。同一签名身份意味着下载版与源码安装之间切换不改变屏幕捕获与辅助功能的授权；改用其他签名身份（如 Developer ID）时才需要重新授权一次。
+
+### 方式二：源码安装
+
 Clone 本仓库后依次执行：
 
 ```bash
-# 1. 生成自签签名证书（一次性机器配置；弹框点"始终信任"）
+# 1. 生成自签签名证书并应用用户域信任（一次性机器配置；信任时弹框点"始终信任"）
+bash scripts/make-cert.sh
 bash scripts/make-cert.sh --trust
 
 # 2. 编译、签名并安装为 /Applications/MoonRise.app
@@ -28,7 +42,7 @@ open /Applications/MoonRise.app
 
 说明：
 
-- 自签证书是签名身份稳定的来源：屏幕捕获授权按签名持久化，ad-hoc 签名每次重建都会让授权失效。脚本按 Developer ID > MoonRiseDev 自签 > ad-hoc 优先级自动选择签名身份（详见 docs/development.md 签名阶梯）。
+- 自签证书是签名身份稳定的来源：屏幕捕获授权按签名持久化，ad-hoc 签名每次重建都会让授权失效。脚本按 Developer ID > MoonRiseSelfSign 自签 > ad-hoc 优先级自动选择签名身份（详见 docs/development.md 签名阶梯）。
 - 启动后 App 以菜单栏形态运行（无 Dock 图标）。
 
 ## 首次设置

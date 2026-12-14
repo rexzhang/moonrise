@@ -42,7 +42,7 @@ public struct RestartBackoff {
 /// 归属不明的进程一律不发信号——MoonRise 不再扫描、清杀外部 Sunshine。
 ///
 /// TCC 归属：子进程的屏幕捕获/辅助功能按"责任进程"归属 MoonRise.app，
-/// 由 scripts/make-cert.sh 生成的自签代码签名证书（MoonRiseDev）保证
+/// 由 scripts/make-cert.sh 生成的自签代码签名证书（MoonRiseSelfSign）保证
 /// 跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效。
 public final class ChildProcessSunshineManager: SunshineManaging, @unchecked Sendable {
     // 线程安全：可变状态全部收口在串行 queue 内（跨队列读走 queue.sync），故可标记 Sendable。

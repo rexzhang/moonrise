@@ -8,7 +8,7 @@
 
 ## 项目一句话
 
-MoonRise：将任意支持 Moonlight 的设备变成 Mac 的扩展屏（包括但不限于 iPad/iPhone/Mac），支持 HiDPI。菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏（Moon 1…Moon N，多扩展屏），每屏绑定一个 MoonRise 托管的独立受管 Sunshine 实例（独立 conf/二进制副本/凭据/端口/子进程 HOME），联动 Moonlight 端把另一台 Mac 变成扩展屏；多台客户端可同时各连一块屏。生命周期即进程：App 在则屏在，退出即销毁并连带停止全部受管实例。用户默认 Sunshine（~/.config/sunshine/）不参与 MoonRise 任何流程，可由用户独立运行；MoonRise 对它的唯一写入 = 设置页用户确认后的「重置 Sunshine 的默认屏幕」（仅删 output_name）。Sunshine 来源唯一 = 受管目录（用户在设置窗口手动从 GitHub Releases 获取，ManagedSunshineStore 下载→验签→换装；未获取 = 锁定态，屏幕功能整体禁用）。屏幕捕获/辅助功能的 TCC 责任进程 = MoonRise.app，由自签代码签名证书（MoonRiseDev，scripts/make-cert.sh）保证授权跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效，这是权限反复丢失的根因，改分辨率/重建时不得回退到 ad-hoc。
+MoonRise：将任意支持 Moonlight 的设备变成 Mac 的扩展屏（包括但不限于 iPad/iPhone/Mac），支持 HiDPI。菜单栏 App 用 CGVirtualDisplay 私有 API 创建 HiDPI 虚拟屏（Moon 1…Moon N，多扩展屏），每屏绑定一个 MoonRise 托管的独立受管 Sunshine 实例（独立 conf/二进制副本/凭据/端口/子进程 HOME），联动 Moonlight 端把另一台 Mac 变成扩展屏；多台客户端可同时各连一块屏。生命周期即进程：App 在则屏在，退出即销毁并连带停止全部受管实例。用户默认 Sunshine（~/.config/sunshine/）不参与 MoonRise 任何流程，可由用户独立运行；MoonRise 对它的唯一写入 = 设置页用户确认后的「重置 Sunshine 的默认屏幕」（仅删 output_name）。Sunshine 来源唯一 = 受管目录（用户在设置窗口手动从 GitHub Releases 获取，ManagedSunshineStore 下载→验签→换装；未获取 = 锁定态，屏幕功能整体禁用）。屏幕捕获/辅助功能的 TCC 责任进程 = MoonRise.app，由自签代码签名证书（MoonRiseSelfSign，scripts/make-cert.sh；本机安装与 GitHub Actions 发行共用同一身份）保证授权跨重建稳定——ad-hoc 签名每次重建 cdhash 变化会导致授权失效，这是权限反复丢失的根因，改分辨率/重建时不得回退到 ad-hoc。
 
 架构与私有 API 实测结论 → Plans/implementation-plan.md（动 VirtualDisplay 层或有私有 API 疑问时必读）；多屏与多实例实测结论 → Plans/multi-display-spike.md（动 Sunshine 集成层时必读）。
 
@@ -31,7 +31,7 @@ MoonRise：将任意支持 Moonlight 的设备变成 Mac 的扩展屏（包括�
 
 ## 验证
 
-swift build && swift test（123 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断 / 关于页）核对（含捕获权限日志推断）。
+swift build && swift test（124 个单测：身份向量、conf 编辑与按键移除、规格校验、边界判定、配置迁移与端口分配、收敛计划、预设、实例键集/端口族/副本（裸二进制与整 bundle 两形态）、配对状态防覆盖、默认屏幕选择重置、非受管进程分类与结束、串流标记状态机、ConfigStore 存取与迁移、版本比较与最低支持判定）。UI 行为用菜单栏每屏开关、设置窗口（通用 / 屏幕管理 / Sunshine / 权限 / 诊断 / 关于页）核对（含捕获权限日志推断）。
 
 构建与错误处理：改动视图（SwiftUI）后用 XcodeBuildMCP 工具触发构建验证；编译失败时先读编译诊断、只修诊断指向的问题，再排查其它文件。
 

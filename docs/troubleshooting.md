@@ -8,7 +8,7 @@
 
 - Sunshine 报无权限 / 编码器探测失败：设置「权限」页实时显示 MoonRise 的屏幕捕获与输入控制状态，授权翻转后全部实例自动重启重跑探测；也可在屏幕管理页对该屏点「重启串流」手动重跑。诊断页的逐屏编码器探测会点名具体缺哪项。
 - 系统设置列表里看不到 MoonRise 条目：点权限页「请求屏幕捕获授权」后在弹窗里点「允许」（不要只点“打开系统设置”）；仍不行就手动添加 /Applications/MoonRise.app。
-- 每次重建后权限失效：说明安装时用了 ad-hoc 签名——运行 bash scripts/make-cert.sh --trust 后重新 install-app.sh（签名阶梯见 docs/development.md）。
+- 每次重建后权限失效：说明安装时用了 ad-hoc 签名——运行 bash scripts/make-cert.sh 生成证书、bash scripts/make-cert.sh --trust 应用信任，再重新 install-app.sh（签名阶梯见 docs/development.md）。
 - 键鼠在 Moon 端不动：输入控制（辅助功能）权限未授予 MoonRise，权限页一键请求后即可。
 
 ## 显示类

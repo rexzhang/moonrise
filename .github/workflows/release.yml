@@ -1,0 +1,211 @@
+# 推送 v* tag 时构建 Universal MoonRise.app，以固定自签名签署并发布到该 tag 的 GitHub Release。
+# 签名凭据仅存在于 release Environment; build job 只在签名步骤引用，其余步骤与发布 job 不接触。
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建并签名
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 60
+    # tag 删除同样会触发 push 事件，跳过
+    if: github.event.deleted == false
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: 校验 tag 来源与版本
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$SHA" FETCH_HEAD; then
+            echo "::error::tag $TAG 未指向 main 历史中的提交"
+            exit 1
+          fi
+          VERSION="$(plutil -extract CFBundleShortVersionString raw assets/Info.plist)"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG 与 assets/Info.plist 版本 v$VERSION 不一致"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG version=$VERSION"
+
+      - name: 检查工具链与 SDK
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK: $SDK"
+          if [ "${SDK%%.*}" -lt 26 ]; then
+            echo "::error::需要 macOS 26+ SDK（当前 $SDK）"
+            exit 1
+          fi
+          swift --version
+
+      - name: 单元测试
+        run: swift test
+
+      - name: 组装 Universal App
+        run: bash scripts/package-app.sh "$RUNNER_TEMP/stage" --universal
+
+      - name: 导入固定签名身份并签名
+        id: sign
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          P12_PASSPHRASE: ${{ secrets.MACOS_SIGNING_P12_PASSPHRASE }}
+          CERT_SHA256: ${{ vars.MACOS_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/stage/MoonRise.app"
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          P12="$RUNNER_TEMP/signing.p12"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          [ -n "$P12_BASE64" ] && [ -n "$P12_PASSPHRASE" ] || { echo "::error::缺少签名 secrets"; exit 1; }
+
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$P12" -P "$P12_PASSPHRASE" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+
+          # 自签证书未受信任，find-identity 默认只列 valid 身份，故不加 -v 取匹配身份
+          LISTING="$(security find-identity -p codesigning "$KEYCHAIN")"
+          COUNT="$(printf '%s\n' "$LISTING" | sed -nE 's/^ *[0-9]+\) [0-9A-F]{40} ".*"/x/p' | wc -l | tr -d ' ')"
+          [ "$COUNT" -eq 1 ] || { echo "::error::临时钥匙串中代码签名身份数应为 1，实际 $COUNT"; exit 1; }
+          LINE="$(printf '%s\n' "$LISTING" | sed -nE 's/^ *[0-9]+\) [0-9A-F]{40} ".*"/&/p' | head -1)"
+          SHA1="$(printf '%s\n' "$LINE" | sed -E 's/^ *[0-9]+\) ([0-9A-F]{40}) ".*/\1/')"
+          NAME="$(printf '%s\n' "$LINE" | sed -E 's/^ *[0-9]+\) [0-9A-F]{40} "(.*)".*/\1/')"
+
+          security find-certificate -c "$NAME" -p "$KEYCHAIN" > "$RUNNER_TEMP/cert.pem"
+          ACTUAL="$(openssl x509 -in "$RUNNER_TEMP/cert.pem" -noout -fingerprint -sha256 \
+            | cut -d= -f2 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          EXPECTED="$(printf '%s' "$CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::证书指纹不符（期望 $EXPECTED，实际 $ACTUAL）"
+            exit 1
+          fi
+
+          echo "签发身份：$NAME（SHA-1 $SHA1）"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          codesign --force --keychain "$KEYCHAIN" --sign "$SHA1" --identifier com.rexzhang.moonrise "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --verbose=4 "$APP" 2>&1 | grep -E 'Identifier=|Authority=' || true
+
+      - name: 打包校验并生成校验文件
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNER_NAME: ${{ steps.sign.outputs.name }}
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/stage/MoonRise.app"
+          ZIP="$RUNNER_TEMP/MoonRise-v$VERSION-macOS-universal.zip"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+          (cd "$RUNNER_TEMP" && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
+
+          # 重新解包往返校验：签名、签发身份、Bundle ID、版本、双架构
+          VERIFY="$RUNNER_TEMP/verify"
+          rm -rf "$VERIFY"
+          ditto -x -k "$ZIP" "$VERIFY"
+          VERIFY_APP="$VERIFY/MoonRise.app"
+          codesign --verify --deep --strict --verbose=2 "$VERIFY_APP"
+          INFO="$(codesign -dvv "$VERIFY_APP" 2>&1)"
+          printf '%s\n' "$INFO" | grep -qx "Identifier=com.rexzhang.moonrise"
+          printf '%s\n' "$INFO" | grep -qx "Authority=$SIGNER_NAME"
+          [ "$(plutil -extract CFBundleIdentifier raw "$VERIFY_APP/Contents/Info.plist")" = "com.rexzhang.moonrise" ]
+          plutil -extract CFBundleShortVersionString raw "$VERIFY_APP/Contents/Info.plist" \
+            | grep -qx "$VERSION"
+          VERIFY_ARCHS="$(lipo -archs "$VERIFY_APP/Contents/MacOS/MoonRise")"
+          echo "往返架构：$VERIFY_ARCHS"
+          case "$VERIFY_ARCHS" in *arm64*) ;; *) echo "::error::缺少 arm64 架构"; exit 1 ;; esac
+          case "$VERIFY_ARCHS" in *x86_64*) ;; *) echo "::error::缺少 x86_64 架构"; exit 1 ;; esac
+
+          awk -v v="$VERSION" 'index($0, "## " v) == 1 { flag=1; next } flag && /^## / { exit } flag { print }' \
+            CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if [ ! -s "$RUNNER_TEMP/release-notes.md" ]; then
+            echo "::error::CHANGELOG.md 缺少版本 $VERSION 的段落"
+            exit 1
+          fi
+
+      - name: 清理签名现场
+        if: always()
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          if [ -f "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          fi
+          rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/cert.pem"
+
+      - name: 上传发布资产
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: moonrise-release
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/MoonRise-v${{ steps.meta.outputs.version }}-macOS-universal.zip
+            ${{ runner.temp }}/MoonRise-v${{ steps.meta.outputs.version }}-macOS-universal.zip.sha256
+            ${{ runner.temp }}/release-notes.md
+
+  publish:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: 下载发布资产
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: moonrise-release
+          path: dist
+
+      - name: 创建 Release 并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ZIP="$(ls MoonRise-*.zip)"
+          [ "$(ls MoonRise-*.zip | wc -l | tr -d ' ')" -eq 1 ] || { echo "::error::发布资产应恰有一个 ZIP"; exit 1; }
+          shasum -a 256 -c "$ZIP.sha256"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG 已存在，不覆盖"
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "MoonRise $TAG" \
+            --notes-file release-notes.md \
+            "$ZIP" "$ZIP.sha256"
+
+          ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in "$ZIP" "$ZIP.sha256"; do
+            printf '%s\n' "$ASSETS" | grep -qx "$f" || { echo "::error::草稿缺少资产：$f"; exit 1; }
+          done
+
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

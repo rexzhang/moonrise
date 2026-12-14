@@ -31,6 +31,8 @@ Moon 端推荐 Moonlight macOS Enhanced（原生客户端），详见 docs/insta
 
 不使用 AI agent？手动部署与全部细节见 docs/install.md（安装 → 首次设置 → 连接）。
 
+也可直接下载发行版：GitHub Releases 提供 Universal App（`MoonRise-vX.Y.Z-macOS-universal.zip` 与同名 `.sha256`），校验后解压到 /Applications 即可。发行版由 CI 用与本机安装相同的固定自签名 `MoonRiseSelfSign` 签署，不是 Apple 公证应用：首次打开可能被 Gatekeeper 拦截，右键 App 选「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/MoonRise.app`。发行版与源码安装共用同一签名身份，两侧切换不改变屏幕捕获与辅助功能授权。
+
 ## 文档
 
 | 文档 | 内容 |

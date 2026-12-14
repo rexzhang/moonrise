@@ -52,13 +52,13 @@ Spike 实测结论（2026-11-10，详见 Plans/multi-display-spike.md）：双�
 - AppController 机械化适配（单屏行为不变）：primaryDisplay 驱动 reconcile/改分辨率；keepHostScaling 全局化；退出改 teardownAll。
 - 测试：AppConfigTests（6）、DisplayReconcilePlanTests（9）、DisplayPresetsTests（3）新增；DisplaySpecTests +3（HiDPI 关=仅主模式/边界拒绝/旧 JSON 解码）；IdentityTests +1（Moon 1 vs Moon 2 serial 区分）。
 
-### R3 Sunshine 多实例（已完成：Core 能力 + 56 项单测全绿；App 接线在 R4）
+### R3 Sunshine 多实例（已完成：Core 能力 + 单测全绿；App 接线在 R4）
 
 已落地：ConfFile createsIfMissing（实例 conf 代建）；InstanceConf（目录/键集/PortAllocator/bind 探测/二进制副本 SHA-256 校验刷新）；SunshineProcessDiscovery + ManagedProcessFamily（ppid 家族排除清杀）；ChildProcessSunshineManager 实例化（label、家族排除）；SunshineInstanceRegistry（懒建实例、二进制副本）；SunshineSync.syncInstance（逐实例 conf 同步，缺失代建）；StreamStateMonitor（日志尾随，标记行 spike 实测口径）。
 实例串行启动/重启由编排层保证（R4）。
-D16 验收 ✅ 通过（2026-11-10 真实 App 实测）：/Applications/MoonRise.app（MoonRiseDev 签名）同时托管主实例（brew 路径，Moon 1 2560×1600）与扩展屏实例（独立副本路径，Moon 2 2048×1536 iPad mini 4），两个子进程均归属 MoonRise 并各自通过编码器探测（双 "Found H.264 encoder"），端口 48089 独立监听，实例目录 UUID 与配置一致。
+D16 验收 ✅ 通过（2026-11-10 真实 App 实测）：/Applications/MoonRise.app 同时托管主实例（brew 路径，Moon 1 2560×1600）与扩展屏实例（独立副本路径，Moon 2 2048×1536 iPad mini 4），两个子进程均归属 MoonRise 并各自通过编码器探测（双 "Found H.264 encoder"），端口 48089 独立监听，实例目录 UUID 与配置一致。
 
-### R4 App/UI 多屏化（已完成，构建与 56 项单测全绿）
+### R4 App/UI 多屏化（已完成，构建与单测全绿）
 
 - DisplayOrchestrator（新）：diff 收敛（丢失槽自动重建、停用屏不复活）、单槽 create/rebuild/remove/suspend、逐实例 conf 同步（值变只重启该实例）、日志尾随串流监控接线；首屏停用/删除联动停主实例（D10）。
 - AppController 重写：菜单只做状态显示（聚合行 + 每屏状态行点击定位窗口 + 全局 Sunshine 子菜单）；统一管理窗口接线（应用/增/删/改名校验/重启/Web UI/复制 IP:端口/排列引导）；看门狗逐槽收敛 + 逐实例保活 + monitor 对账 + 权限翻转重启全部实例；退出逐实例停止 + 全部销屏。
@@ -68,7 +68,7 @@ D16 验收 ✅ 通过（2026-11-10 真实 App 实测）：/Applications/MoonRise
 
 ### R5 文档与规则修订（已完成）
 
-- AGENTS.md：项目一句话多屏化；命名/模式数组/ConfFile 键集硬约束修订；新增多实例二进制路径独立、家族排除清杀两条硬约束；验证节更新（56 项单测）。
+- AGENTS.md：项目一句话多屏化；命名/模式数组/ConfFile 键集硬约束修订；新增多实例二进制路径独立、家族排除清杀两条硬约束；验证节更新（单测全绿）。
 - Plans/implementation-plan.md 追加 M5（已完成，含 D16 遗留验收）；Plans/multi-display-plan.md（设计+实施记录合订）落库。
 - README 多屏概述；docs/install.md 菜单/管理窗口/多屏使用（发现不可用、手动 IP:端口、逐实例 PIN）；docs/architecture.md 多屏架构图与设计要点；docs/troubleshooting.md 多屏类条目；docs/development.md 模块结构与测试描述更新。
 - PermissionPanel 保持主实例定位（权限流程与主实例绑定，多实例重启入口在管理窗口/Sunshine 菜单）。

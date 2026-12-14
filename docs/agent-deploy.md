@@ -16,17 +16,17 @@
 | macOS 版本 ≥ 14 | `sw_vers -productVersion` | 14.0+（实测 27） |
 | Xcode 命令行工具 | `swiftc --version` | 输出版本号（无则 `xcode-select --install`） |
 | 芯片架构 | `uname -m` | `arm64` 或 `x86_64` |
-| 签名身份 | `security find-identity -v -p codesigning` | 出现 MoonRiseDev 或 Developer ID（无 → 第 1 阶段补做） |
+| 签名身份 | `security find-identity -v -p codesigning` | 出现 MoonRiseSelfSign 或 Developer ID（无 → 第 1 阶段补做） |
 
 ## 部署流程
 
 ### 阶段 1：签名证书（一次性）
 
-命令：`bash scripts/make-cert.sh --trust`
+命令：`bash scripts/make-cert.sh` 生成证书，随后 `bash scripts/make-cert.sh --trust` 应用用户域信任。
 
-用户指引：系统弹框点"始终信任"。
+用户指引：--trust 步骤系统弹框点"始终信任"。
 
-锚点：`security find-identity -v -p codesigning` 出现 "MoonRiseDev"。
+锚点：`security find-identity -v -p codesigning` 出现 "MoonRiseSelfSign"。
 
 注意：此证书保证 TCC 授权跨重建稳定——缺失时禁止进入阶段 2。
 
@@ -38,7 +38,7 @@
     cd moonrise
     bash scripts/install-app.sh
 
-预期输出：`Build complete` → `✅ 已用签名身份：MoonRiseDev（TCC 授权跨重建稳定）` → `✅ 安装完成：/Applications/MoonRise.app`。
+预期输出：`Build complete` → `✅ 已用签名身份：MoonRiseSelfSign（TCC 授权跨重建稳定）` → `✅ 安装完成：/Applications/MoonRise.app`。
 
 锚点：`codesign -dvv /Applications/MoonRise.app` 的 Authority 非 "-"（即非 ad-hoc）。
 
@@ -96,7 +96,7 @@
 | 锚点 | 命令 / 路径 | 通过标准 |
 |---|---|---|
 | 进程 | `pgrep -x MoonRise` | 有输出 |
-| 签名 | `codesign -dvv /Applications/MoonRise.app` | Authority=MoonRiseDev 或 Developer ID |
+| 签名 | `codesign -dvv /Applications/MoonRise.app` | Authority=MoonRiseSelfSign 或 Developer ID |
 | 端口监听 | `lsof -nP -iTCP:<端口> -sTCP:LISTEN` | sunshine 进程监听（端口以卡片徽章为准，新装首屏通常 48089） |
 | 逐槽状态 | `~/.local/state/moonrise/state.json` 的 `screens[].syncStatus` | 已启用屏 = 已同步 |
 | 实例目录 | `~/.config/moonrise/sunshine-instances/` | 每个已启用屏一个 UUID 目录 |
@@ -123,7 +123,7 @@
 
     cd moonrise && git pull && bash scripts/install-app.sh && open /Applications/MoonRise.app
 
-TCC 授权保持（MoonRiseDev 签名不变）；屏幕配置、实例数据与配对不受影响。
+TCC 授权保持（MoonRiseSelfSign 签名不变）；屏幕配置、实例数据与配对不受影响。
 
 ## 维护约定
 
