@@ -86,7 +86,8 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           security import "$P12" -P "$P12_PASSPHRASE" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
 
           # 自签证书未受信任，find-identity 默认只列 valid 身份，故不加 -v 取匹配身份
           LISTING="$(security find-identity -p codesigning "$KEYCHAIN")"
@@ -107,6 +108,9 @@ jobs:
 
           echo "签发身份：${NAME}（SHA-1 ${SHA1}）"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          # 一次性 runner 上信任自签根证书，codesign 才能将其识别为有效签名身份
+          sudo security add-trusted-cert -d -r trustRoot \
+            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem"
           codesign --force --keychain "$KEYCHAIN" --sign "$SHA1" --identifier com.rexzhang.moonrise "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -d --verbose=4 "$APP" 2>&1 | grep -E 'Identifier=|Authority=' || true
@@ -150,6 +154,7 @@ jobs:
       - name: 清理签名现场
         if: always()
         run: |
+          security list-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db" || true
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           if [ -f "$KEYCHAIN" ]; then
             security delete-keychain "$KEYCHAIN" 2>/dev/null || true
