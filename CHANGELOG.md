@@ -2,6 +2,9 @@
 
 ## Next
 
+- fix: 修改屏幕窗口选择预设后联动填充规格
+- feat: 修改与添加屏幕窗口给出系统设置分辨率指引
+
 ## 0.4.0 - 20261214
 
 - feat: 推送 v* tag 时由 GitHub Actions 构建 Universal App 并以固定自签名发布 Release

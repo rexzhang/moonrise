@@ -1096,7 +1096,7 @@ struct ScreensPageView: View {
                     Text("Retina 指引（公共信息）")
                         .font(.callout.weight(.semibold))
                     Text("Retina 清晰度取决于两项设置：")
-                    Text("① 系统设置 → 显示器：选中 Moon 屏，分辨率选择逻辑分辨率（“看起来像” = 像素尺寸的一半）")
+                    Text("① 系统设置 → 显示器：选中 Moon 屏，按该屏「修改…」窗口给出的应选值设置分辨率（HiDPI 开启时选「看起来像」逻辑尺寸）")
                     Text("② Moon 端 Moonlight：分辨率设为与该屏像素尺寸一致、全屏显示")
                 }
                 .font(.caption)
@@ -1173,9 +1173,9 @@ private struct ScreenCard: View {
                 Text(specText)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
-                if display.hiDPI {
-                    // 等效分辨率徽章：Moon 端 Retina 显示模式的关键值，突出显示
-                    Text("等效 \(display.width / 2)×\(display.height / 2)")
+                if display.spec.modeSpecs.count > 1 {
+                    // 等效分辨率徽章：仅在有逻辑模式时显示，值取声明的逻辑尺寸
+                    Text("等效 \(display.spec.logicalWidth)×\(display.spec.logicalHeight)")
                         .font(.callout.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.tint)
                         .padding(.horizontal, 8)
