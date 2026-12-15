@@ -37,6 +37,18 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config.displays[0].width, 2560)
         XCTAssertEqual(config.displays[0].height, 1600)
         XCTAssertTrue(config.keepHostScaling)
+        XCTAssertTrue(config.closeSettingsOnCommandQ)
+    }
+
+    func testCloseSettingsOnCommandQDefaultsAndRoundTrip() throws {
+        let missing = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        XCTAssertTrue(missing.closeSettingsOnCommandQ)
+        let disabled = try JSONDecoder().decode(
+            AppConfig.self, from: Data(#"{"closeSettingsOnCommandQ": false}"#.utf8))
+        XCTAssertFalse(disabled.closeSettingsOnCommandQ)
+        let roundTrip = try JSONDecoder().decode(
+            AppConfig.self, from: try JSONEncoder().encode(disabled))
+        XCTAssertFalse(roundTrip.closeSettingsOnCommandQ)
     }
 
     func testNewShapeRoundTripPreservesSlots() throws {

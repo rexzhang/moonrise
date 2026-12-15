@@ -40,6 +40,17 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(store.config.sunshine.disableAudioStreaming)
     }
 
+    func testCloseSettingsOnCommandQMutationPersists() {
+        let defaults = freshDefaults()
+        let store = ConfigStore(defaults: defaults)
+        XCTAssertTrue(store.config.closeSettingsOnCommandQ)
+        store.mutate { $0.closeSettingsOnCommandQ = false }
+        XCTAssertFalse(store.config.closeSettingsOnCommandQ)
+
+        let reopened = ConfigStore(defaults: defaults)
+        XCTAssertFalse(reopened.config.closeSettingsOnCommandQ)
+    }
+
     func testLegacyFileImportArchivesAndPopulatesBlob() throws {
         let defaults = freshDefaults()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

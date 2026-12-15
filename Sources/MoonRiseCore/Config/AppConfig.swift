@@ -66,6 +66,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var displays: [DisplayConfig]
     /// 虚拟屏建立/销毁后自动恢复 host 显示器的缩放基线（全局开关，默认开启）
     public var keepHostScaling: Bool
+    /// 设置窗口聚焦时 ⌘Q 仅关闭设置窗口而不退出 App（默认开启）
+    public var closeSettingsOnCommandQ: Bool
     public var sunshine: SunshineConfig
 
     public struct SunshineConfig: Codable, Equatable, Sendable {
@@ -85,16 +87,22 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
     }
 
-    public init(displays: [DisplayConfig]? = nil, keepHostScaling: Bool = true, sunshine: SunshineConfig = .init()) {
+    public init(
+        displays: [DisplayConfig]? = nil,
+        keepHostScaling: Bool = true,
+        closeSettingsOnCommandQ: Bool = true,
+        sunshine: SunshineConfig = .init()
+    ) {
         self.displays = displays ?? [DisplayConfig(slotNumber: 1, name: "Moon 1", width: 2560, height: 1600, refreshRate: 60)]
         self.keepHostScaling = keepHostScaling
+        self.closeSettingsOnCommandQ = closeSettingsOnCommandQ
         self.sunshine = sunshine
     }
 
     // MARK: - 迁移读取（旧单屏 display 键 → displays 数组，D8）
 
     private enum CodingKeys: String, CodingKey {
-        case displays, keepHostScaling, sunshine, display
+        case displays, keepHostScaling, closeSettingsOnCommandQ, sunshine, display
     }
 
     private struct LegacyDisplay: Decodable {
@@ -128,6 +136,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
             self.displays = [DisplayConfig(slotNumber: 1, name: "Moon 1", width: 2560, height: 1600, refreshRate: 60)]
         }
         keepHostScaling = try c.decodeIfPresent(Bool.self, forKey: .keepHostScaling) ?? legacy?.keepHostScaling ?? true
+        closeSettingsOnCommandQ = try c.decodeIfPresent(Bool.self, forKey: .closeSettingsOnCommandQ) ?? true
         sunshine = try c.decodeIfPresent(SunshineConfig.self, forKey: .sunshine) ?? SunshineConfig()
     }
 
@@ -136,6 +145,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(displays, forKey: .displays)
         try c.encode(keepHostScaling, forKey: .keepHostScaling)
+        try c.encode(closeSettingsOnCommandQ, forKey: .closeSettingsOnCommandQ)
         try c.encode(sunshine, forKey: .sunshine)
     }
 

@@ -52,6 +52,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var terminationInProgress = false
     private var terminationReplied = false
     private var terminationFallback: Task<Void, Never>?
+    /// 偏好写入串行链（当前仅 ⌘Q 偏好使用）与退出后拒收标记。
+    private var preferenceWriteTask: Task<Void, Never>?
+    private var acceptsPreferenceWrites = true
 
     // MARK: - 生命周期
 
@@ -62,6 +65,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // SwiftUI 入口下的原 main.swift 职责：菜单栏 App 始终从附件形态启动
         NSApp.setActivationPolicy(.accessory)
+        // 启动偏好先注入主线程投影并安装 ⌘Q 监听，不等建屏或 Sunshine
+        SettingsCoordinator.shared.model.closeSettingsOnCommandQ = engine.initialCloseSettingsOnCommandQ
+        SettingsCoordinator.shared.startQuitKeyMonitor()
         // SettingsLink 直接开窗不经过 showSettings：模型刷新挂窗口出现钩子
         SettingsCoordinator.shared.onSettingsShown = { [weak self] in
             self?.wireScreenCallbacks()
@@ -101,12 +107,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         if terminationReplied { return .terminateNow }
         guard !terminationInProgress else { return .terminateLater }
         terminationInProgress = true
+        acceptsPreferenceWrites = false
         terminationFallback = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(10))
             self?.replyToTermination()
         }
         let engine = self.engine
+        let pendingPreferenceWrite = preferenceWriteTask
         Task { @MainActor [weak self] in
+            if let pendingPreferenceWrite {
+                await pendingPreferenceWrite.value
+            }
             await engine.shutdown()
             self?.replyToTermination()
         }
@@ -123,6 +134,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SettingsCoordinator.shared.stopQuitKeyMonitor()
         if latestSnapshot?.config.keepHostScaling ?? true {
             HostDisplayModeKeeper.restoreAll()   // Moon 销毁后恢复 host 缩放
         }
@@ -567,6 +579,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// ⌘Q 偏好：投影已在开关 binding 即时更新，落盘按变更顺序串行；退出开始后拒收新修改。
+    private func setCloseSettingsOnCommandQ(_ enabled: Bool) {
+        guard acceptsPreferenceWrites else { return }
+        SettingsCoordinator.shared.model.closeSettingsOnCommandQ = enabled
+        let previous = preferenceWriteTask
+        let engine = self.engine
+        preferenceWriteTask = Task {
+            if let previous {
+                await previous.value
+            }
+            await engine.setCloseSettingsOnCommandQ(enabled)
+        }
+    }
+
     /// 开机自启（设置通用页唯一入口；失败弹框提示安装场景限制）。
     private func setLoginItem(_ enabled: Bool) {
         guard #available(macOS 13.0, *) else { return }
@@ -619,6 +645,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             },
             setDisableAudioStreaming: { [weak self] disabled in self?.toggleAudioStreaming(disabled: disabled) },
+            setCloseSettingsOnCommandQ: { [weak self] enabled in self?.setCloseSettingsOnCommandQ(enabled) },
             setLoginItem: { [weak self] enabled in self?.setLoginItem(enabled) },
             restartAllInstances: { [weak self] handler in self?.restartAllInstances(handler: handler) },
             resyncAll: { [weak self] handler in self?.resyncAll(handler: handler) },

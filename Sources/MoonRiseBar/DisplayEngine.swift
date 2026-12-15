@@ -39,6 +39,8 @@ struct EngineError: Error, Sendable {
 
 /// 引擎 actor：全部阻塞操作（建屏、进程启停、文件复制）在此执行，主线程只等待结果。
 actor DisplayEngine {
+    /// 启动时读取的偏好（主线程启动同步注入，不等引擎建栈）。
+    nonisolated let initialCloseSettingsOnCommandQ: Bool
     private let store: ConfigStore
     private var controller: VirtualDisplayController?
     private var registry: SunshineInstanceRegistry?
@@ -48,7 +50,9 @@ actor DisplayEngine {
     private var hostScalingRestorePending = false
 
     init() {
-        store = ConfigStore()
+        let store = ConfigStore()
+        self.store = store
+        self.initialCloseSettingsOnCommandQ = store.config.closeSettingsOnCommandQ
     }
 
     /// 串流状态变化观察者：由主 actor 注册，只做刷新，不参与引擎状态。
@@ -286,6 +290,10 @@ actor DisplayEngine {
 
     func setKeepHostScaling(_ enabled: Bool) {
         store.mutate { $0.keepHostScaling = enabled }
+    }
+
+    func setCloseSettingsOnCommandQ(_ enabled: Bool) {
+        store.mutate { $0.closeSettingsOnCommandQ = enabled }
     }
 
     func setAudioStreamingDisabled(_ disabled: Bool) {

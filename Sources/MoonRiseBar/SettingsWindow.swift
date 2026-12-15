@@ -99,6 +99,8 @@ struct ScreenCallbacks {
     var applyAdd: ((DisplayConfig, @escaping @MainActor (String?) -> Void) -> Void)?
     var setKeepHostScaling: ((Bool) -> Void)?
     var setDisableAudioStreaming: ((Bool) -> Void)?
+    /// 设置窗口聚焦时 ⌘Q 仅关闭窗口的偏好（由 AppController 串行落盘）。
+    var setCloseSettingsOnCommandQ: ((Bool) -> Void)?
     var setLoginItem: ((Bool) -> Void)?
     /// 维护动作：completion 在动作完成后主线程回调（通用页反馈闭环）。
     var restartAllInstances: ((@escaping MainActorCompletion) -> Void)?
@@ -139,6 +141,8 @@ final class SettingsModel: ObservableObject {
     @Published var summaries: [AppController.ScreenSummary] = []
     @Published var keepHostScaling = true
     @Published var disableAudioStreaming = false
+    /// ⌘Q 仅关闭设置窗口（启动时从持久化偏好注入，之后只随开关变更，不被周期快照回写）
+    @Published var closeSettingsOnCommandQ = true
     @Published var loginItemEnabled = false
     @Published var lanAddresses: [String] = []
     @Published var errors: [UUID: String] = [:]
@@ -328,6 +332,10 @@ final class SettingsCoordinator {
     private var appIsRegular = false
     /// nonisolated(unsafe)：仅 deinit（非隔离）读取以移除观察者，写入全部在主 actor。
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    /// 本地快捷键监听令牌；仅 deinit 读取以移除监听。
+    nonisolated(unsafe) private var quitKeyMonitor: Any?
+    /// 已消费的退出组合键物理键码：继续消费长按产生的自动重复，直到抬键或下一次独立按下。
+    private var consumedQuitKeyCode: UInt16?
     private var heightCancellables: Set<AnyCancellable> = []
     /// 设置窗口出现（登记）时的钩子：AppController 在此刷新回调接线与页面数据。
     var onSettingsShown: (() -> Void)?
@@ -350,6 +358,11 @@ final class SettingsCoordinator {
         observeWindow(NSWindow.willCloseNotification) { [weak self] window in
             self?.handleWindowWillClose(window)
         }
+        // SwiftUI 关闭 Settings 窗口后可能复用同一 NSWindow 重开且不再运行场景探针：
+        // 重新成为 key 时补登记，避免协调器停留在 settingsClosed。
+        observeWindow(NSWindow.didBecomeKeyNotification) { [weak self] window in
+            self?.handleWindowBecameKey(window)
+        }
     }
 
     /// 注册窗口通知观察者：回调固定在主队列，取出窗口引用后回到主 actor 执行。
@@ -367,6 +380,66 @@ final class SettingsCoordinator {
                 handler(window)
             }
         })
+    }
+
+    // MARK: - 键盘（⌘Q）
+
+    /// 注册应用内按键监听：仅设置窗口聚焦且偏好开启时把 ⌘Q 转为关闭窗口。
+    func startQuitKeyMonitor() {
+        guard quitKeyMonitor == nil else { return }
+        quitKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let handled = MainActor.assumeIsolated {
+                self?.handleQuitKeyEvent(event) ?? false
+            }
+            return handled ? nil : event
+        }
+    }
+
+    /// 移除按键监听（提交退出时调用）。
+    func stopQuitKeyMonitor() {
+        if let quitKeyMonitor {
+            NSEvent.removeMonitor(quitKeyMonitor)
+            self.quitKeyMonitor = nil
+        }
+        consumedQuitKeyCode = nil
+    }
+
+    private func handleQuitKeyEvent(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .keyUp:
+            if consumedQuitKeyCode == event.keyCode {
+                consumedQuitKeyCode = nil
+            }
+            return false
+        case .keyDown:
+            // 长按自动重复：已关窗后继续吞掉同一键，避免触发菜单退出
+            if event.isARepeat {
+                return consumedQuitKeyCode == event.keyCode
+            }
+            consumedQuitKeyCode = nil
+            guard model.closeSettingsOnCommandQ,
+                  NSApp.isActive,
+                  NSApp.modalWindow == nil,
+                  let window = settingsWindow,
+                  !settingsClosed,
+                  window.isKeyWindow,
+                  window.attachedSheet == nil,
+                  registrations[ObjectIdentifier(window)]?.role == .settings,
+                  isCommandQ(event)
+            else { return false }
+            consumedQuitKeyCode = event.keyCode
+            window.performClose(nil)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 仅含 Command 的修饰键（忽略 Caps Lock），且按当前键盘布局在 Command 下生成 q。
+    private func isCommandQ(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.subtracting(.capsLock) == .command else { return false }
+        return event.characters?.lowercased() == "q"
     }
 
     // MARK: - 场景窗口登记
@@ -610,6 +683,11 @@ final class SettingsCoordinator {
         centerOnMainScreen(window)
     }
 
+    private func handleWindowBecameKey(_ window: NSWindow?) {
+        guard let window, window === settingsWindow, settingsClosed else { return }
+        registerSceneWindow(window, role: .settings)
+    }
+
     private func handleWindowWillClose(_ window: NSWindow?) {
         guard let window else { return }
         if window === settingsWindow {
@@ -627,6 +705,9 @@ final class SettingsCoordinator {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        if let quitKeyMonitor {
+            NSEvent.removeMonitor(quitKeyMonitor)
+        }
     }
 
     /// 设置窗口尺寸 = 设计定宽 780 + 当前页实测高（+ 标题栏与工具栏 tab 条 80），钳制后居中。
@@ -860,6 +941,12 @@ struct GeneralPageView: View {
                     Toggle("", isOn: loginBinding).labelsHidden().toggleStyle(.switch)
                         .accessibilityLabel("开机自启")
                 }
+                Divider()
+                RichRow(symbol: "command", title: "⌘Q 仅关闭设置窗口",
+                        detail: "开启后，在设置窗口按 ⌘Q 只关闭窗口；仍可从菜单栏退出 MoonRise") {
+                    Toggle("", isOn: closeSettingsOnCommandQBinding).labelsHidden().toggleStyle(.switch)
+                        .accessibilityLabel("⌘Q 仅关闭设置窗口")
+                }
             }
             SettingsGroupBox(title: "维护") {
                 RichRow(symbol: "arrow.triangle.2.circlepath", title: "重启全部实例",
@@ -911,6 +998,15 @@ struct GeneralPageView: View {
             set: { newValue in
                 model.disableAudioStreaming = newValue
                 model.callbacks.setDisableAudioStreaming?(newValue)
+            })
+    }
+
+    private var closeSettingsOnCommandQBinding: Binding<Bool> {
+        Binding(
+            get: { model.closeSettingsOnCommandQ },
+            set: { newValue in
+                model.closeSettingsOnCommandQ = newValue
+                model.callbacks.setCloseSettingsOnCommandQ?(newValue)
             })
     }
 
