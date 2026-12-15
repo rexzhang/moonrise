@@ -629,6 +629,19 @@ final class AppController: NSObject, NSApplicationDelegate {
                     NSWorkspace.shared.open(url)
                 }
             },
+            openDisplaySystemSettings: {
+                // macOS 13+ 显示器面板由 ExtensionKit 扩展承载（旧偏好面板标识作为回退）
+                let identifiers = [
+                    "com.apple.Displays-Settings.extension",
+                    "com.apple.preference.displays",
+                ]
+                for identifier in identifiers {
+                    if let url = URL(string: "x-apple.systempreferences:\(identifier)"),
+                       NSWorkspace.shared.open(url) {
+                        break
+                    }
+                }
+            },
             resetDefaultSunshineScreen: { [weak self] in
                 self?.resetDefaultSunshineScreenSelection()
             })

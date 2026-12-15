@@ -106,6 +106,8 @@ struct ScreenCallbacks {
     var requestCapturePermission: (() -> Void)?
     var requestInputControlPermission: (() -> Void)?
     var openCaptureSystemSettings: (() -> Void)?
+    /// 打开系统设置 → 显示器（屏幕管理页指引入口）。
+    var openDisplaySystemSettings: (() -> Void)?
     /// 重置用户默认 Sunshine 的屏幕选择（移除默认 conf 的 output_name；需用户确认）。
     var resetDefaultSunshineScreen: (() -> Void)?
 }
@@ -1266,6 +1268,9 @@ struct ScreensPageView: View {
                         .disabled(!model.sunshineReady)
                 }
                 HStack {
+                    Button("打开系统设置 · 显示器") {
+                        model.callbacks.openDisplaySystemSettings?()
+                    }
                     Spacer()
                     Button("添加屏幕…") {
                         openWindow(id: "moonrise.add")
